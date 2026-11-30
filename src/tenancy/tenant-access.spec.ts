@@ -154,6 +154,8 @@ describe('TenantGuard: quién puede llamar a qué', () => {
       await deja('MiPlanController', 'pagarConMercadoPago', { sesion: suspendida(admin) });
       await deja('MiPlanController', 'pagarConQr', { sesion: suspendida(admin) });
       await deja('MiPlanController', 'verificarQr', { sesion: suspendida(admin) });
+      await deja('MiPlanController', 'pedirTransferencia', { sesion: suspendida(admin) });
+      await deja('MiPlanController', 'verificarTransferencia', { sesion: suspendida(admin) });
     });
 
     test('no abre estadías nuevas ni cambia configuración, cualquiera sea el rol', async () => {

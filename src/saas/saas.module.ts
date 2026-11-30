@@ -8,6 +8,7 @@ import { User } from 'src/users/entities/user.entity';
 import { SuscripcionesService } from './suscripciones.service';
 import { SuscripcionesController } from './suscripciones.controller';
 import { MiPlanController } from './mi-plan.controller';
+import { TransferenciaPlanService } from './transferencia-plan.service';
 import { SuscripcionesScheduler } from './suscripciones.scheduler';
 import { MercadoPagoPlataforma } from './mercadopago-plataforma';
 import { CobrosPlataformaService } from './cobros-plataforma.service';
@@ -41,6 +42,7 @@ import { PlanesPublicosController } from './planes-publicos.controller';
     SuscripcionesScheduler,
     MercadoPagoPlataforma,
     CobrosPlataformaService,
+    TransferenciaPlanService,
   ],
   exports: [TypeOrmModule, SuscripcionesService, CobrosPlataformaService],
 })

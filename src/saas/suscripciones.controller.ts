@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseUUIDPipe,
@@ -234,6 +235,15 @@ export class SuscripcionesController {
     @Body() dto: RegistrarPagoSaasDto,
   ) {
     return this.suscripciones.registrarPago(id, dto, this.actor(req));
+  }
+
+  // Un pedido de transferencia al alias en revisión cuya transferencia no era de esta empresa.
+  @Delete('empresas/:id/suscripcion/transferencia')
+  descartarTransferencia(
+    @Req() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.suscripciones.descartarTransferencia(id, this.actor(req));
   }
 
   @Post('empresas/:id/suscripcion/pagos/:facturaId/anular')

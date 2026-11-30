@@ -14,6 +14,7 @@ import { tenantContext } from 'src/tenancy/tenant-context';
 import { SuscripcionesService } from './suscripciones.service';
 import { CobrosPlataformaService } from './cobros-plataforma.service';
 import { ActivarDebitoDto } from './dto/suscripciones.dto';
+import { TransferenciaPlanService } from './transferencia-plan.service';
 
 // El plan de la empresa visto por su administrador: qué tiene cada playa, hasta cuándo pagó, sus
 // pagos y cómo pagar (débito automático, MercadoPago o transferencia). No figura en
@@ -27,6 +28,7 @@ export class MiPlanController {
   constructor(
     private readonly suscripciones: SuscripcionesService,
     private readonly cobros: CobrosPlataformaService,
+    private readonly transferencias: TransferenciaPlanService,
     private readonly config: ConfigService,
   ) {}
 
@@ -69,6 +71,11 @@ export class MiPlanController {
       // Con la clave pública, el débito se activa con la tarjeta en el panel, sin cuenta de
       // MercadoPago; sin ella, confirmándolo en MercadoPago.
       mercadoPagoClavePublica: this.cobros.clavePublica(),
+      // Transferencia al alias de la plataforma, que el sistema reconoce sola (sin comisión).
+      transferenciaAlias: this.transferencias.disponible(),
+      transferencia: this.transferencias.disponible()
+        ? await this.comoPlataforma(() => this.transferencias.estado(empresaId))
+        : null,
     };
   }
 
@@ -115,6 +122,29 @@ export class MiPlanController {
       this.cobros.desactivarDebito(empresaId, usuario),
     );
     return { ok: true };
+  }
+
+  // Pagar por transferencia al alias: devuelve el importe exacto (con centavos propios) y el alias.
+  @Post('transferencia')
+  pedirTransferencia(@Req() req: any) {
+    this.usuario(req);
+    const empresaId = this.empresa();
+    return this.comoPlataforma(() => this.transferencias.pedir(empresaId));
+  }
+
+  // Mientras espera la transferencia: si ya entró, se asienta.
+  @Post('transferencia/verificar')
+  verificarTransferencia(@Req() req: any) {
+    this.usuario(req);
+    const empresaId = this.empresa();
+    return this.comoPlataforma(() => this.transferencias.verificar(empresaId));
+  }
+
+  @Delete('transferencia')
+  cancelarTransferencia(@Req() req: any) {
+    this.usuario(req);
+    const empresaId = this.empresa();
+    return this.comoPlataforma(() => this.transferencias.cancelar(empresaId));
   }
 
   // Al volver de MercadoPago: le pregunta por los pagos de esta empresa y asienta los aprobados.

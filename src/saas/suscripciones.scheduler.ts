@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { SuscripcionesService } from './suscripciones.service';
 import { CobrosPlataformaService } from './cobros-plataforma.service';
+import { TransferenciaPlanService } from './transferencia-plan.service';
 
 // Las tareas de las cuentas con la plataforma. Corren sin tenantContext a propósito —trabajan
 // sobre todas las empresas, con el rol dueño— y son idempotentes, así que reiniciar o tener dos
@@ -13,6 +14,7 @@ export class SuscripcionesScheduler {
   constructor(
     private readonly suscripciones: SuscripcionesService,
     private readonly cobros: CobrosPlataformaService,
+    private readonly transferencias: TransferenciaPlanService,
   ) {}
 
   /**
@@ -44,6 +46,22 @@ export class SuscripcionesScheduler {
     } catch (error) {
       this.logger.error(
         `No se pudieron revisar los pagos de MercadoPago: ${error instanceof Error ? error.message : error}`,
+      );
+    }
+    await this.buscarTransferencias();
+  }
+
+  /**
+   * Cada 5 minutos, las transferencias al alias de los pedidos abiertos: por si la empresa transfirió
+   * y cerró la pantalla. Sin pedidos abiertos no se le pregunta nada a MercadoPago.
+   */
+  @Cron('*/5 * * * *', { timeZone: 'America/Argentina/Buenos_Aires' })
+  async buscarTransferencias() {
+    try {
+      await this.transferencias.revisarTodos();
+    } catch (error) {
+      this.logger.error(
+        `No se pudieron revisar las transferencias al alias: ${error instanceof Error ? error.message : error}`,
       );
     }
   }

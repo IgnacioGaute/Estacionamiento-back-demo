@@ -19,6 +19,7 @@ const Registration = load('tickets/entities/ticket-registration.entity', 'Ticket
 const SuscripcionesService = load('saas/suscripciones.service', 'SuscripcionesService');
 const { CobrosPlataformaService, empresaDeReferencia } = require('../dist/saas/cobros-plataforma.service');
 const MercadoPagoPlataforma = load('saas/mercadopago-plataforma', 'MercadoPagoPlataforma');
+const TransferenciaPlanService = load('saas/transferencia-plan.service', 'TransferenciaPlanService');
 const SuscripcionesController = load('saas/suscripciones.controller', 'SuscripcionesController');
 const reglas = require('../dist/saas/estado-cuenta');
 const { tenantContext, installTenantConnections } = require('../dist/tenancy/tenant-context');
@@ -58,6 +59,7 @@ before(async () => {
       await new (load('database/migrations/1790000025000-periodos-de-pago', 'PeriodosDePago1790000025000'))().up(runner);
       await new (load('database/migrations/1790000045000-qr-plan', 'QrPlan1790000045000'))().up(runner);
       await new (load('database/migrations/1790000049000-primer-mes-completo', 'PrimerMesCompleto1790000049000'))().up(runner);
+      await new (load('database/migrations/1790000059000-transferencia-plan', 'TransferenciaPlan1790000059000'))().up(runner);
     }
   } finally {
     await runner.release();
@@ -500,6 +502,12 @@ function mercadoPagoFalso(prefijo = 'deb') {
     debitos: new Map(),
     cobros: new Map(),
     configurado: () => true,
+    // Las transferencias recibidas en la cuenta de la plataforma (al alias o CVU).
+    transferencias: [],
+    async transferenciasRecibidas(desde) {
+      mp.llamadas.push(['transferenciasRecibidas', desde]);
+      return mp.transferencias.filter((t) => t.fecha.getTime() >= desde.getTime() - 60_000).map((t) => ({ ...t }));
+    },
     async crearPago(datos) {
       mp.llamadas.push(['crearPago', datos]);
       return { id: 'pref-' + mp.llamadas.length, url: 'https://mp.test/pagar' };
@@ -958,4 +966,144 @@ test('períodos de pago: trimestral factura 3 meses con 10% menos, se paga y se 
   assert.deepEqual(miPlan.periodos.map((p) => p.codigo), ['MENSUAL', 'ANUAL'], 'la empresa ve los que se ofrecen');
   await servicio.editarPeriodo('TRIMESTRAL', { activo: true });
   await servicio.editarPeriodo('ANUAL', { descuento: 15 });
+});
+
+test('transferencia al alias: centavos propios por empresa, se asienta sola una vez y ante la duda va a revisión', async () => {
+  const mp = mercadoPagoFalso('trf');
+  const config = (valores) => ({ get: (clave) => valores[clave] });
+  const conAlias = config({ PLATAFORMA_ALIAS: 'plataforma.estacionamiento', PLATAFORMA_TITULAR: 'Plataforma SA' });
+  // Cada «momento» es otra instancia: la búsqueda en MercadoPago se recuerda unos segundos.
+  const servicioTrf = () => new TransferenciaPlanService(servicio, mp, conAlias);
+  const transferencias = servicioTrf();
+
+  // Sin alias configurado no se ofrece.
+  const sinAlias = new TransferenciaPlanService(servicio, mp, config({}));
+  assert.equal(sinAlias.disponible(), false);
+
+  // Dos empresas que deben exactamente lo mismo.
+  const a = await nuevaEmpresa('Transfiere A', { diasPrueba: 0, alta: dia(-2) });
+  const b = await nuevaEmpresa('Transfiere B', { diasPrueba: 0, alta: dia(-2) });
+  for (const e of [a, b]) await servicio.asignarPlan(e.empresa.id, e.playas[0].id, { planId: (await plan('CHICA')).id }, superUser.id);
+  await servicio.revisarVencimientos();
+  await assert.rejects(sinAlias.pedir(a.empresa.id), /no está disponible/);
+  const deuda = (await servicio.resumen(a.empresa.id)).facturaPendiente;
+  assert.equal((await servicio.resumen(b.empresa.id)).facturaPendiente.importe, deuda.importe);
+
+  // Dos pestañas de A a la vez: queda un solo pedido y las dos ven el mismo importe.
+  const [pedidoA, otraPestania] = await Promise.all([transferencias.pedir(a.empresa.id), servicioTrf().pedir(a.empresa.id)]);
+  assert.equal(pedidoA.importe, otraPestania.importe);
+  const pedidoB = await transferencias.pedir(b.empresa.id);
+  assert.equal(pedidoA.estado, 'ESPERANDO');
+  assert.equal(pedidoA.alias, 'plataforma.estacionamiento');
+  assert.equal(pedidoA.base, deuda.importe);
+  assert.ok(pedidoA.importe > deuda.importe && pedidoA.importe < deuda.importe + 1, 'lleva centavos');
+  assert.notEqual(pedidoA.importe, pedidoB.importe, 'cada empresa tiene sus centavos');
+  // Volver a pedir mantiene los centavos (puede haber transferido ya).
+  assert.equal((await transferencias.pedir(a.empresa.id)).importe, pedidoA.importe);
+  // El índice único: dos pedidos abiertos no pueden tener el mismo importe.
+  await assert.rejects(
+    ds.query('UPDATE suscripciones SET "transferenciaImporte" = $2 WHERE "empresaId" = $1', [b.empresa.id, pedidoA.importe.toFixed(2)]),
+    /duplicate key|suscripciones_transferencia_importe/,
+  );
+
+  assert.equal((await transferencias.verificar(a.empresa.id)).estado, 'ESPERANDO');
+
+  // Entra la transferencia exacta de A y, de alguien, una por el importe redondo (sin centavos).
+  const ahora = new Date();
+  mp.transferencias.push(
+    { operacionId: 'OP-A', importe: pedidoA.importe, fecha: ahora },
+    { operacionId: 'OP-REDONDA', importe: deuda.importe, fecha: ahora },
+  );
+  // La pantalla, la revisión periódica y otra consulta llegan juntas: comparten una búsqueda y se
+  // asienta una sola vez.
+  const luego = servicioTrf();
+  const busquedas = mp.llamadas.filter(([q]) => q === 'transferenciasRecibidas').length;
+  const [vista] = await Promise.all([
+    luego.verificar(a.empresa.id),
+    luego.revisarTodos(),
+    luego.verificar(a.empresa.id),
+  ]);
+  assert.equal(mp.llamadas.filter(([q]) => q === 'transferenciasRecibidas').length - busquedas, 1, 'una sola búsqueda');
+  assert.ok(['PAGADA', 'SIN_PEDIDO'].includes(vista.estado));
+  const [pagada, ...otras] = await pagadas(a.empresa.id);
+  assert.equal(otras.length, 0, 'un solo pago');
+  assert.equal(pagada.id, deuda.id, 'pagó la factura que veía en su panel');
+  assert.equal(pagada.medio, 'TRANSFERENCIA');
+  assert.equal(pagada.referencia, 'mp:OP-A');
+  assert.equal(pagada.importe, deuda.importe, 'se registra lo que debía; los centavos solo identifican');
+  assert.match(pagada.nota, /verificada/);
+  assert.equal(pagada.registradaPor, null);
+  assert.equal((await servicio.resumen(a.empresa.id)).estado, 'AL_DIA');
+  assert.equal(await servicio.pedidoTransferencia(a.empresa.id), null, 'el pedido se cierra al asentar');
+  const asiento = (await servicio.detalle(a.empresa.id)).historial.find((h) => h.accion === 'SUSCRIPCION_PAGO');
+  assert.equal(asiento.detalle.automatico, true);
+
+  // La transferencia redonda puede ser de B (debe lo mismo) o de cualquiera: no se elige sola.
+  await servicioTrf().revisarTodos();
+  const enRevision = await servicio.pedidoTransferencia(b.empresa.id);
+  assert.equal(enRevision.estado, 'REVISION');
+  assert.deepEqual(enRevision.operaciones, ['OP-REDONDA']);
+  assert.equal((await pagadas(b.empresa.id)).length, 0);
+  await assert.rejects(transferencias.cancelar(b.empresa.id), /revisando/);
+  // Volver a pedir no la borra: sigue en revisión.
+  assert.equal((await servicioTrf().pedir(b.empresa.id)).estado, 'REVISION');
+  // Aunque después llegue la exacta, uno en revisión no se confirma solo.
+  mp.transferencias.push({ operacionId: 'OP-B', importe: pedidoB.importe, fecha: new Date() });
+  await servicioTrf().revisarTodos();
+  assert.equal((await pagadas(b.empresa.id)).length, 0);
+  assert.equal((await servicio.detalle(b.empresa.id)).transferencia.estado, 'REVISION', 'el super admin la ve');
+  // El super admin la confirma registrando el pago con la operación: el pedido se cierra como pagado
+  // (esa operación no se marca después como «sin pedido»).
+  await servicio.registrarPago(b.empresa.id, { meses: 1, importe: deuda.importe, medio: 'TRANSFERENCIA', fecha: hoy, referencia: 'mp:OP-B' }, superUser.id);
+  assert.equal(await servicio.pedidoTransferencia(b.empresa.id), null);
+  await servicioTrf().revisarTodos();
+  assert.deepEqual((await servicio.detalle(b.empresa.id)).transferenciasSinPedido, []);
+
+  // Una operación ya usada no paga otra factura.
+  assert.equal(await servicio.acreditarTransferencia(a.empresa.id, { operacionId: 'OP-A', importe: pedidoA.importe, fecha: hoy }), 'NADA');
+  assert.equal((await pagadas(a.empresa.id)).length, 1);
+
+  // Pasa una hora: las transferencias de arriba quedan antes de los pedidos que siguen.
+  for (const t of mp.transferencias) t.fecha = new Date(t.fecha.getTime() - 3_600_000);
+
+  // Los centavos de un pedido cerrado no se le dan a otro durante una semana: una transferencia
+  // tardía nunca le paga el plan a otra empresa. Se marca para el super admin.
+  const c =await nuevaEmpresa('Transfiere C', { diasPrueba: 0, alta: dia(-2) });
+  const d = await nuevaEmpresa('Transfiere D', { diasPrueba: 0, alta: dia(-2) });
+  for (const e of [c, d]) await servicio.asignarPlan(e.empresa.id, e.playas[0].id, { planId: (await plan('CHICA')).id }, superUser.id);
+  await servicio.revisarVencimientos();
+  const pedidoC = await servicioTrf().pedir(c.empresa.id);
+  assert.equal((await servicioTrf().cancelar(c.empresa.id)).estado, 'SIN_PEDIDO');
+  const ocupadosAntes = [pedidoA.importe, pedidoB.importe, pedidoC.importe];
+  for (let i = 0; i < 5; i++) {
+    const pedidoD = await servicioTrf().pedir(d.empresa.id);
+    assert.ok(!ocupadosAntes.some((x) => Math.abs(x - pedidoD.importe) < 0.005), 'no repite centavos de la semana');
+    await servicioTrf().cancelar(d.empresa.id);
+  }
+  // C vuelve a pedir lo mismo: retoma sus centavos (pudo haberlos anotado).
+  assert.equal((await servicioTrf().pedir(c.empresa.id)).importe, pedidoC.importe);
+  // C paga por otro medio y después transfiere igual: no se pierde, se marca.
+  await servicio.acreditarPagoMercadoPago(c.empresa.id, { id: 'trf-qr-1', monto: pedidoC.base, fecha: hoy, debito: false });
+  assert.equal(await servicio.pedidoTransferencia(c.empresa.id), null);
+  mp.transferencias.push({ operacionId: 'OP-C-TARDE', importe: pedidoC.importe, fecha: new Date() });
+  await servicioTrf().revisarTodos();
+  const marcadas = (await servicio.detalle(c.empresa.id)).transferenciasSinPedido;
+  assert.equal(marcadas.length, 1);
+  assert.deepEqual(marcadas[0].operaciones, ['OP-C-TARDE']);
+  assert.equal(marcadas[0].motivo, 'OTRO_PAGO');
+  assert.equal((await pagadas(c.empresa.id)).length, 1, 'no se asentó dos veces');
+  await servicioTrf().revisarTodos();
+  assert.deepEqual((await servicio.detalle(c.empresa.id)).transferenciasSinPedido[0].operaciones, ['OP-C-TARDE'], 'se marca una vez');
+
+  // Si cambió lo que debe mientras esperaba, la transferencia no se asienta sola: va a revisión.
+  const pedidoD = await servicioTrf().pedir(d.empresa.id);
+  await ds.query(`UPDATE facturas_saas SET importe = importe + 1000 WHERE "empresaId" = $1 AND estado = 'PENDIENTE'`, [d.empresa.id]);
+  mp.transferencias.push({ operacionId: 'OP-D', importe: pedidoD.importe, fecha: new Date() });
+  await servicioTrf().revisarTodos();
+  assert.equal((await servicio.pedidoTransferencia(d.empresa.id)).estado, 'REVISION');
+  assert.equal((await pagadas(d.empresa.id)).length, 0);
+  // El super admin la descarta (no era de esta empresa): queda en el historial.
+  const descartado = await servicio.descartarTransferencia(d.empresa.id, superUser.id);
+  assert.equal(descartado.transferencia, null);
+  assert.ok(descartado.historial.some((h) => h.accion === 'SUSCRIPCION_TRANSFERENCIA_DESCARTADA'));
 });

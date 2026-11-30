@@ -352,6 +352,19 @@ export class SuscripcionesService {
     return {
       cuenta: resumen,
       notas: fila?.notas ?? null,
+      // Un pago por transferencia al alias que la empresa pidió y todavía no entró (en revisión, con
+      // las operaciones de MercadoPago que podrían ser el pago, para registrarlo a mano).
+      transferencia: await this.pedidoTransferencia(empresaId),
+      // Transferencias por el importe de un pedido ya cerrado (pagó por otro medio, canceló o venció):
+      // la empresa pudo haber pagado dos veces. Se revisan en MercadoPago.
+      transferenciasSinPedido: (await this.pedidosTransferenciaCerrados(empresaId))
+        .filter((c) => c.sinPedido.length)
+        .map((c) => ({
+          importe: c.importe,
+          motivo: c.motivo,
+          cerradoEl: c.cerradoEl.toISOString(),
+          operaciones: c.sinPedido,
+        })),
       playas: playas.map((p: any) => {
         const linea = resumen.planes.find((l) => l.playaId === p.id) ?? null;
         const u = uso.get(p.id);
@@ -1145,6 +1158,202 @@ export class SuscripcionesService {
     );
   }
 
+  // ── Transferencia al alias de la plataforma (ver transferencia-plan.ts) ──────────────────────
+
+  /** El pedido de transferencia abierto de la empresa, si hay. */
+  async pedidoTransferencia(empresaId: string): Promise<PedidoGuardado | null> {
+    const [fila] = await this.dataSource.query(
+      `SELECT "empresaId", ${CAMPOS_PEDIDO} FROM suscripciones
+       WHERE "empresaId" = $1 AND "transferenciaImporte" IS NOT NULL`,
+      [empresaId],
+    );
+    return fila ? aPedido(fila) : null;
+  }
+
+  /** Todos los pedidos abiertos (para buscar en MercadoPago una sola vez por todos). */
+  async pedidosTransferenciaAbiertos(): Promise<PedidoGuardado[]> {
+    const filas = await this.dataSource.query(
+      `SELECT "empresaId", ${CAMPOS_PEDIDO} FROM suscripciones
+       WHERE "transferenciaImporte" IS NOT NULL ORDER BY "transferenciaBuscarDesde"`,
+    );
+    return filas.map(aPedido);
+  }
+
+  /**
+   * Los pedidos cerrados en la última semana (de una empresa o de todas). Sus importes no se le dan a
+   * otro pedido (una transferencia tardía no puede pagarle el plan a otra empresa) y lo que entre por
+   * ese importe se marca para que el super admin lo vea.
+   */
+  async pedidosTransferenciaCerrados(empresaId?: string): Promise<PedidoCerrado[]> {
+    const filas = await this.dataSource.query(
+      `SELECT s."empresaId", x AS pedido
+       FROM suscripciones s, jsonb_array_elements(s."transferenciasCerradas") x
+       WHERE (x->>'cerradoEl')::timestamptz > now() - interval '${DIAS_CERRADOS} days'
+         AND ($1::uuid IS NULL OR s."empresaId" = $1)`,
+      [empresaId ?? null],
+    );
+    return filas.map((f: any) => aCerrado(f.empresaId, f.pedido));
+  }
+
+  /**
+   * Guarda un pedido nuevo si la empresa no tiene uno abierto (dos pestañas a la vez: queda el
+   * primero y la segunda lo ve). Si retoma un pedido suyo cerrado, sale de los cerrados. El índice
+   * único rechaza un importe que otra empresa acaba de tomar: quien llama elige otros centavos.
+   * Devuelve si lo guardó.
+   */
+  async guardarPedidoTransferencia(
+    empresaId: string,
+    pedido: Omit<PedidoGuardado, 'empresaId' | 'estado' | 'operaciones'>,
+  ) {
+    const resultado = await this.dataSource.query(
+      `UPDATE suscripciones SET "transferenciaImporte" = $2, "transferenciaBase" = $3,
+         "transferenciaDesde" = $4, "transferenciaBuscarDesde" = $5, "transferenciaVence" = $6,
+         "transferenciaEstado" = 'ESPERANDO', "transferenciaOperaciones" = NULL,
+         "transferenciasCerradas" = (
+           SELECT COALESCE(jsonb_agg(x), '[]'::jsonb) FROM jsonb_array_elements("transferenciasCerradas") x
+           WHERE (x->>'importe')::numeric <> $2::numeric
+         )
+       WHERE "empresaId" = $1 AND "transferenciaImporte" IS NULL
+       RETURNING "empresaId"`,
+      [empresaId, pedido.importe.toFixed(2), pedido.base, pedido.desde, pedido.buscarDesde, pedido.vence],
+    );
+    return filasAfectadas(resultado) > 0;
+  }
+
+  /** Renueva el vencimiento de un pedido que sigue esperando (mismos centavos). */
+  async renovarPedidoTransferencia(empresaId: string, importe: number, vence: Date) {
+    await this.dataSource.query(
+      `UPDATE suscripciones SET "transferenciaVence" = $3
+       WHERE "empresaId" = $1 AND "transferenciaImporte" = $2 AND "transferenciaEstado" = 'ESPERANDO'`,
+      [empresaId, importe.toFixed(2), vence],
+    );
+  }
+
+  /** Solo si sigue siendo ese pedido: uno nuevo pedido mientras tanto no se toca. */
+  async revisionPedidoTransferencia(empresaId: string, importe: number, operaciones: string[]) {
+    await this.dataSource.query(
+      `UPDATE suscripciones SET "transferenciaEstado" = 'REVISION', "transferenciaOperaciones" = $3::jsonb
+       WHERE "empresaId" = $1 AND "transferenciaImporte" = $2`,
+      [empresaId, importe.toFixed(2), JSON.stringify(operaciones)],
+    );
+  }
+
+  /**
+   * Cierra el pedido (queda en los cerrados de la semana). Solo si sigue siendo ese importe y, salvo
+   * `incluyeRevision`, si sigue esperando: uno que otra revisión acaba de pasar a REVISION no se
+   * borra. Devuelve si lo cerró.
+   */
+  async cerrarPedidoTransferencia(
+    empresaId: string,
+    importe: number,
+    motivo: MotivoCierrePedido,
+    incluyeRevision = false,
+  ) {
+    const resultado = await this.dataSource.query(
+      `${CERRAR_PEDIDO} AND "transferenciaImporte" = $4
+         AND ($5::boolean OR "transferenciaEstado" = 'ESPERANDO')
+       RETURNING "empresaId"`,
+      [empresaId, motivo, null, importe.toFixed(2), incluyeRevision],
+    );
+    return filasAfectadas(resultado) > 0;
+  }
+
+  /** Una transferencia que entró por el importe de un pedido ya cerrado: la ve el super admin. */
+  async marcarTransferenciaSinPedido(empresaId: string, importe: number, operacion: string) {
+    await this.dataSource.query(
+      `UPDATE suscripciones SET "transferenciasCerradas" = (
+         SELECT COALESCE(jsonb_agg(
+           CASE WHEN (x->>'importe')::numeric = $2::numeric AND NOT (COALESCE(x->'sinPedido', '[]'::jsonb) ? $3)
+             THEN jsonb_set(x, '{sinPedido}', COALESCE(x->'sinPedido', '[]'::jsonb) || to_jsonb($3::text))
+             ELSE x END), '[]'::jsonb)
+         FROM jsonb_array_elements("transferenciasCerradas") x)
+       WHERE "empresaId" = $1`,
+      [empresaId, importe.toFixed(2), operacion],
+    );
+  }
+
+  /** El super admin descarta un pedido (en revisión, la transferencia no era de esta empresa). */
+  async descartarTransferencia(empresaId: string, actor: string | null) {
+    await this.enCuenta(empresaId, async (m) => {
+      const resultado = await m.query(`${CERRAR_PEDIDO} RETURNING "empresaId"`, [
+        empresaId,
+        'DESCARTADA',
+        null,
+      ]);
+      if (filasAfectadas(resultado) > 0)
+        await this.auditar(m, empresaId, actor, 'SUSCRIPCION_TRANSFERENCIA_DESCARTADA', {});
+    });
+    return this.detalle(empresaId);
+  }
+
+  /** De estas operaciones de MercadoPago, las que ya pagaron una factura. */
+  async transferenciasUsadas(operaciones: string[]) {
+    if (!operaciones.length) return new Set<string>();
+    const filas = await this.dataSource.query(
+      `SELECT referencia FROM facturas_saas WHERE medio = 'TRANSFERENCIA' AND referencia = ANY($1)`,
+      [operaciones.map((o) => `mp:${o}`)],
+    );
+    return new Set<string>(filas.map((f: any) => String(f.referencia).slice(3)));
+  }
+
+  /**
+   * La transferencia que coincidió con el pedido: se asienta una sola vez por operación (y el índice
+   * único es la última red). Con la cuenta bloqueada se vuelve a mirar que el pedido siga abierto,
+   * esperando, por ese importe, y que lo que debe siga siendo lo del pedido: si cambió (otra factura,
+   * otro plan), no se asienta y devuelve 'DISTINTO' para que pase a revisión.
+   */
+  async acreditarTransferencia(
+    empresaId: string,
+    pago: { operacionId: string; importe: number; fecha: string },
+  ): Promise<'ASENTADA' | 'DISTINTO' | 'NADA'> {
+    let resultado: 'ASENTADA' | 'DISTINTO' | 'NADA' = 'NADA';
+    const referencia = `mp:${pago.operacionId}`;
+    await this.enCuenta(empresaId, async (m, cuenta) => {
+      const [fila] = await m.query(
+        `SELECT "empresaId", ${CAMPOS_PEDIDO} FROM suscripciones WHERE "empresaId" = $1`,
+        [empresaId],
+      );
+      const pedido = fila?.importe != null ? aPedido(fila) : null;
+      if (
+        !pedido ||
+        pedido.estado !== 'ESPERANDO' ||
+        Math.abs(pedido.importe - pago.importe) >= 0.005
+      )
+        return;
+      const ya = await m
+        .getRepository(FacturaSaas)
+        .existsBy({ medio: 'TRANSFERENCIA', referencia });
+      if (ya) return;
+      const pendiente = await m
+        .getRepository(FacturaSaas)
+        .findOneBy({ empresaId, estado: 'PENDIENTE' });
+      if (
+        pendiente &&
+        (pendiente.desde !== pedido.desde || Number(pendiente.importe) !== pedido.base)
+      ) {
+        resultado = 'DISTINTO';
+        return;
+      }
+      const hoy = hoyAR();
+      await this.asentarPago(
+        m,
+        cuenta,
+        {
+          meses: pendiente?.meses ?? Number(cuenta.periodoMeses),
+          // Lo que debía: los centavos solo identifican la transferencia.
+          importe: pedido.base,
+          medio: 'TRANSFERENCIA',
+          fecha: pago.fecha > hoy ? hoy : pago.fecha,
+          referencia,
+          nota: `Transferencia al alias verificada en MercadoPago (${pesos(pedido.importe)})`,
+        },
+        null,
+      );
+      resultado = 'ASENTADA';
+    });
+    return resultado;
+  }
+
   /** De qué empresa es una suscripción de MercadoPago (para los avisos). */
   async empresaDeDebito(debitoId: string) {
     const [fila] = await this.dataSource.query(
@@ -1258,6 +1467,16 @@ export class SuscripcionesService {
         { empresaId },
         { pagadoHasta: periodo.hasta, prorrogaHasta: null },
       );
+    // Cualquier pago cierra el pedido de transferencia que estuviera abierto: ya no debe ese
+    // importe. Queda en los cerrados de la semana: si igual llega una transferencia por ese importe,
+    // la revisión la marca para el super admin (la empresa pudo haber pagado dos veces).
+    const porTransferencia =
+      dto.medio === 'TRANSFERENCIA' && !!dto.referencia?.startsWith('mp:');
+    await m.query(CERRAR_PEDIDO, [
+      empresaId,
+      porTransferencia ? 'PAGADA' : 'OTRO_PAGO',
+      porTransferencia ? dto.referencia!.slice(3) : null,
+    ]);
     await this.reactivarSiCorresponde(
       m,
       { ...cuenta, pagadoHasta: periodo.hasta, prorrogaHasta: null },
@@ -1269,7 +1488,10 @@ export class SuscripcionesService {
       meses,
       desde: periodo.desde,
       hasta: periodo.hasta,
-      ...(dto.medio === 'MERCADOPAGO' && !actor ? { automatico: true } : {}),
+      ...(!actor &&
+      (dto.medio === 'MERCADOPAGO' || dto.referencia?.startsWith('mp:'))
+        ? { automatico: true }
+        : {}),
     });
   }
 
@@ -1617,3 +1839,99 @@ export class SuscripcionesService {
     });
   }
 }
+
+// ── Pedido de transferencia al alias ─────────────────────────────────────────────────────────────
+
+export type PedidoGuardado = {
+  empresaId: string;
+  importe: number;
+  base: number;
+  desde: string;
+  buscarDesde: Date;
+  vence: Date;
+  estado: 'ESPERANDO' | 'REVISION';
+  operaciones: string[];
+};
+
+const CAMPOS_PEDIDO = `"transferenciaImporte" AS importe, "transferenciaBase" AS base,
+  "transferenciaDesde"::text AS desde, "transferenciaBuscarDesde" AS "buscarDesde",
+  "transferenciaVence" AS vence, "transferenciaEstado" AS estado,
+  "transferenciaOperaciones" AS operaciones`;
+
+// Cuánto queda un pedido cerrado en `transferenciasCerradas`: sus centavos no se le dan a otro
+// pedido y lo que entre por ese importe se marca.
+const DIAS_CERRADOS = 7;
+
+export type MotivoCierrePedido =
+  | 'PAGADA'
+  | 'OTRO_PAGO'
+  | 'CANCELADA'
+  | 'VENCIDA'
+  | 'REEMPLAZADA'
+  | 'DESCARTADA';
+
+export type PedidoCerrado = {
+  empresaId: string;
+  importe: number;
+  base: number;
+  desde: string;
+  buscarDesde: Date;
+  cerradoEl: Date;
+  motivo: MotivoCierrePedido;
+  // La operación que lo pagó (si fue por transferencia): no se marca como sin pedido.
+  operacion: string | null;
+  // Transferencias por ese importe que entraron con el pedido ya cerrado.
+  sinPedido: string[];
+};
+
+// Cierra el pedido abierto de la empresa ($1) dejándolo en los cerrados de la semana con su motivo
+// ($2) y la operación que lo pagó ($3). Quien lo usa puede agregar condiciones al WHERE.
+const CERRAR_PEDIDO = `UPDATE suscripciones SET
+  "transferenciasCerradas" = (
+    SELECT COALESCE(jsonb_agg(x), '[]'::jsonb) FROM jsonb_array_elements("transferenciasCerradas") x
+    WHERE (x->>'cerradoEl')::timestamptz > now() - interval '${DIAS_CERRADOS} days'
+  ) || jsonb_build_array(jsonb_build_object(
+    'importe', "transferenciaImporte", 'base', "transferenciaBase", 'desde', "transferenciaDesde",
+    'buscarDesde', "transferenciaBuscarDesde", 'cerradoEl', now(), 'motivo', $2::text,
+    'operacion', $3::text, 'operaciones', COALESCE("transferenciaOperaciones", '[]'::jsonb))),
+  "transferenciaImporte" = NULL, "transferenciaBase" = NULL, "transferenciaDesde" = NULL,
+  "transferenciaBuscarDesde" = NULL, "transferenciaVence" = NULL, "transferenciaEstado" = NULL,
+  "transferenciaOperaciones" = NULL
+WHERE "empresaId" = $1 AND "transferenciaImporte" IS NOT NULL`;
+
+function aCerrado(empresaId: string, x: any): PedidoCerrado {
+  return {
+    empresaId,
+    importe: Number(x?.importe),
+    base: Number(x?.base),
+    desde: String(x?.desde ?? ''),
+    buscarDesde: new Date(x?.buscarDesde),
+    cerradoEl: new Date(x?.cerradoEl),
+    motivo: x?.motivo,
+    operacion: x?.operacion ?? null,
+    sinPedido: Array.isArray(x?.sinPedido) ? x.sinPedido.map(String) : [],
+  };
+}
+
+// TypeORM devuelve [filas, cantidad] para UPDATE … RETURNING en PostgreSQL.
+function filasAfectadas(resultado: any): number {
+  if (Array.isArray(resultado) && Array.isArray(resultado[0])) return resultado[0].length;
+  if (Array.isArray(resultado) && typeof resultado[1] === 'number') return resultado[1];
+  return Array.isArray(resultado) ? resultado.length : 0;
+}
+
+function aPedido(f: any): PedidoGuardado {
+  return {
+    empresaId: f.empresaId,
+    importe: Number(f.importe),
+    base: Number(f.base),
+    desde: f.desde,
+    buscarDesde: new Date(f.buscarDesde),
+    vence: new Date(f.vence),
+    estado: f.estado === 'REVISION' ? 'REVISION' : 'ESPERANDO',
+    operaciones: Array.isArray(f.operaciones) ? f.operaciones.map(String) : [],
+  };
+}
+
+const pesos = (n: number) =>
+  `$${n.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;

@@ -172,8 +172,9 @@ landing» apagado) deja de mostrarse. Lo pactado con cada playa no cambia.
 - Administrador: `/admin/plan` («Mi plan»), con las tarjetas de la landing y su plan resaltado.
   Datos de transferencia y WhatsApp desde `PLATAFORMA_DATOS_PAGO` y `PLATAFORMA_WHATSAPP`.
 - Administrador: `/admin/plan/pagar`, a donde lleva el aviso: importe, qué cubre, vencimiento o
-  atraso y las formas de pago: MercadoPago y débito automático (con MercadoPago configurado no se
-  ofrece transferencia; sin él, transferencia con `PLATAFORMA_DATOS_PAGO`). Con el débito
+  atraso y las formas de pago: débito automático, transferencia al alias verificada (si está
+  `PLATAFORMA_ALIAS`), MercadoPago y QR. Sin MercadoPago configurado, transferencia a mano con
+  `PLATAFORMA_DATOS_PAGO`. Con el débito
   activo, la franja no recuerda vencimientos: solo avisa si MercadoPago no pudo cobrar.
 - Todos: una franja fina bajo la barra superior, en todas las pantallas, cuando la prueba o el mes
   vencen en 3 días o menos (se puede cerrar por la sesión), cuando terminó la prueba, cuando el
@@ -208,6 +209,51 @@ esas credenciales ni al revés. Sin el token, Mi plan ofrece solo transferencia 
   mientras está en pantalla y la revisión periódica revisa la orden abierta. Se asienta con el id de
   pago de la orden; el aviso de pagos no la toma (su referencia no es `plan:`), así el mismo pago no
   entra con dos ids. Solo se consulta una orden con la referencia de la empresa de la sesión.
+- **Transferencia al alias (sin comisión).** Lo que cobra MercadoPago (link, QR, débito) lleva su
+  comisión y su plazo de liberación; una transferencia directa al alias o CVU de la cuenta de la
+  plataforma, no. Con `PLATAFORMA_ALIAS` (y el token), `POST /mi-plan/transferencia` le da a la
+  empresa el alias y un importe con **centavos propios** (`$70.000,37`): MercadoPago no informa quién
+  transfirió ni el concepto, así que el importe es lo que la identifica. Dos pedidos abiertos nunca
+  comparten importe (índice único `suscripciones_transferencia_importe`; el pedido vive en las
+  columnas `transferencia*` de `suscripciones`, vale 72 h y se renueva con los mismos centavos si
+  vuelve a pedirlo). La pantalla consulta cada 5 s (`POST /mi-plan/transferencia/verificar`) y una
+  tarea cada 5 minutos revisa todos los pedidos abiertos; las dos comparten una búsqueda en
+  `/v1/payments/search` con el token de la plataforma (como mucho una cada 5 s). Cuenta como
+  transferencia lo mismo que en la verificación por alias de las playas
+  (`esTransferenciaRecibida`: cobrada por la cuenta, aprobada, en pesos, sin `external_reference`,
+  `PSP_TRANSFER` + `bank_transfer` o `money_transfer`). Reglas (`src/saas/transferencia-plan.ts`):
+  - **Exactamente una** transferencia por el importe exacto, desde que se pidió (2 minutos de margen)
+    hasta un día después de vencer → se asienta sola: factura `TRANSFERENCIA`, `referencia` =
+    `mp:<operación>` (índice único `facturas_saas_transferencia_mp`), importe = lo que debía (los
+    centavos solo identifican), auditoría `automatico`. Con la cuenta bloqueada se vuelve a mirar que
+    el pedido siga abierto y por ese importe; una operación ya usada no paga otra factura.
+  - **Dos o más** por el importe exacto, o una por el importe **redondo** (sin los centavos, que puede
+    ser de cualquiera que deba lo mismo) → `REVISION`: no se elige sola. La empresa ve «Estamos
+    revisando tu transferencia» y no puede cancelarlo; el super admin lo ve en la ficha (Plan →
+    «Transferencia para revisar», con las operaciones) y registra el pago a mano.
+  - Si entró la exacta pero lo que debe ya no es lo del pedido (otra factura, otro plan), no se
+    asienta sola: `REVISION`. También se vuelve a mirar con la cuenta bloqueada.
+  - Cualquier pago asentado (por cualquier medio) cierra el pedido abierto. Sin transferencia, el
+    pedido se cierra si ya no debe eso (pagó de otra forma, cambió el plan) o un día después de
+    vencer; solo si sigue esperando (uno que otra revisión pasó a `REVISION` no se cierra).
+  - **Cerrados de la semana** (`suscripciones.transferenciasCerradas`): un pedido cerrado (pagado,
+    otro pago, cancelado, vencido, reemplazado, descartado) queda 7 días con su importe. Esos
+    centavos no se le dan a otro pedido, así una transferencia tardía nunca le paga el plan a otra
+    empresa; si la misma empresa vuelve a pedir lo mismo, retoma sus centavos (y lo que entró desde
+    aquel pedido cuenta). Lo que entre por el importe de un cerrado (salvo la operación que lo pagó)
+    se marca y el super admin lo ve en la ficha («Entró una transferencia por un pedido ya cerrado»:
+    pudo haber pagado dos veces).
+  - Los pedidos en `REVISION` no se vuelven a buscar en MercadoPago (la ventana de búsqueda queda
+    acotada a los que esperan y a los cerrados de la semana). El super admin registra el pago o, si
+    no era de esa empresa, lo descarta (`DELETE /tenancy/empresas/:id/suscripcion/transferencia`,
+    queda en el historial).
+  - Dos pedidos simultáneos de la misma empresa (dos pestañas): el guardado es condicional y queda
+    uno solo.
+  - Una transferencia que llega sin ningún pedido abierto ni cerrado que la espere no se ve: queda en
+    MercadoPago.
+  - «Prefiero pagar de otra forma» (`DELETE /mi-plan/transferencia`) revisa antes por si ya entró.
+  Pruebas: `transferencia-plan.spec.ts` (reglas), `mercadopago-plataforma-qr.spec.ts` (búsqueda) y
+  `test/suscripciones.integration.cjs` (dos empresas que deben lo mismo, concurrencia, revisión).
 - **Débito automático.** `POST /mi-plan/debito { email, tarjeta? }` crea una suscripción de
   MercadoPago (`preapproval` sin plan asociado). Con `MERCADOPAGO_PLATAFORMA_PUBLIC_KEY`, el panel
   muestra el formulario de tarjeta de MercadoPago (Card Payment Brick, sus campos en sus marcos) y

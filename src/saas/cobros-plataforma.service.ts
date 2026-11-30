@@ -66,29 +66,13 @@ export class CobrosPlataformaService {
     return this.mp.clavePublica();
   }
 
-  /**
-   * Lo que hay para pagar ahora: lo que debe o, si está al día, su próxima factura (en prueba, el
-   * primer pago hasta fin de mes, proporcional o mensualidad entera según lo acordado).
-   */
-  private aPagar(cuenta: ResumenCuenta) {
-    const pendiente = cuenta.facturaPendiente;
-    if (pendiente) return pendiente;
-    if (
-      ['PRUEBA', 'AL_DIA', 'VENCIDA', 'SUSPENDIDA'].includes(cuenta.estado) &&
-      cuenta.proximaFactura &&
-      cuenta.proximaFactura.importe > 0
-    )
-      return cuenta.proximaFactura;
-    return null;
-  }
-
   async pagar(empresaId: string) {
     const cuenta = await this.suscripciones.resumen(empresaId);
     if (cuenta.estado === 'BONIFICADA')
       throw new BadRequestException(
         'Tu cuenta está bonificada: no tenés nada para pagar.',
       );
-    const a = this.aPagar(cuenta);
+    const a = loQueHayQuePagar(cuenta);
     if (!a?.importe)
       throw new BadRequestException('No tenés nada para pagar por ahora.');
     return this.mp.crearPago({
@@ -169,7 +153,7 @@ export class CobrosPlataformaService {
       throw new BadRequestException(
         'Tu cuenta está bonificada: no tenés nada para pagar.',
       );
-    const a = this.aPagar(cuenta);
+    const a = loQueHayQuePagar(cuenta);
     if (!a?.importe)
       throw new BadRequestException('No tenés nada para pagar por ahora.');
     if (!(await this.qrDisponible()))
@@ -470,6 +454,23 @@ export class CobrosPlataformaService {
         );
     }
   }
+}
+
+/**
+ * Lo que hay para pagar ahora: lo que debe o, si está al día, su próxima factura (en prueba, el
+ * primer pago hasta fin de mes, proporcional o mensualidad entera según lo acordado). Lo mismo para
+ * el link, el QR y la transferencia al alias.
+ */
+export function loQueHayQuePagar(cuenta: ResumenCuenta) {
+  const pendiente = cuenta.facturaPendiente;
+  if (pendiente) return pendiente;
+  if (
+    ['PRUEBA', 'AL_DIA', 'VENCIDA', 'SUSPENDIDA'].includes(cuenta.estado) &&
+    cuenta.proximaFactura &&
+    cuenta.proximaFactura.importe > 0
+  )
+    return cuenta.proximaFactura;
+  return null;
 }
 
 /** «plan:<empresa>:<desde>» o «debito:<empresa>» → la empresa. Cualquier otra cosa no es nuestra. */

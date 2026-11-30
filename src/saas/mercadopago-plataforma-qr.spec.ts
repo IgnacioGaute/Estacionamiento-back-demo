@@ -76,4 +76,33 @@ describe('MercadoPagoPlataforma: QR del plan', () => {
     }));
     await expect(mp.ordenQr('ORD1')).resolves.toEqual({ id: 'ORD1', estado: 'processed', pagada: true, pagoId: 'PAY1', monto: 25000, referencia: 'plan_x_20261026' });
   });
+
+  it('transferencias recibidas: pagina, y solo cuenta ingresos aprobados a la cuenta de la plataforma sin referencia nuestra', async () => {
+    const plataforma = new SinEspera({ get: (k: string) => ({ MERCADOPAGO_PLATAFORMA_ACCESS_TOKEN: 'token-plataforma' })[k] } as unknown as ConfigService);
+    const base = { collector_id: 999, status: 'approved', currency_id: 'ARS', point_of_interaction: { type: 'PSP_TRANSFER' }, payment_type_id: 'bank_transfer' };
+    const pagina1 = [
+      { ...base, id: 1, transaction_amount: 70000.37, date_approved: '2026-11-30T15:00:00.000-03:00' },
+      // Lo que pagó la cuenta (otro cobrador), un cobro con referencia nuestra y uno pendiente: no son ingresos por transferencia.
+      { ...base, id: 2, collector_id: 111, transaction_amount: 500 },
+      { ...base, id: 3, transaction_amount: 70000, external_reference: 'plan:x:2026-11-01' },
+      { ...base, id: 4, transaction_amount: 70000, status: 'pending' },
+      ...Array.from({ length: 96 }, (_, i) => ({ ...base, id: 100 + i, collector_id: 111, transaction_amount: 1 })),
+    ];
+    fetchMock
+      .mockResolvedValueOnce(responde(200, { id: 999 }))
+      .mockResolvedValueOnce(responde(200, { results: pagina1, paging: { total: 101 } }))
+      .mockResolvedValueOnce(responde(200, { results: [{ ...base, id: 5, operation_type: 'money_transfer', point_of_interaction: {}, payment_type_id: 'account_money', transaction_amount: 12.5, date_created: '2026-11-30T16:00:00.000-03:00' }], paging: { total: 101 } }));
+    const lista = await plataforma.transferenciasRecibidas(new Date('2026-11-30T17:00:00.000Z'));
+    expect(lista).toEqual([
+      { operacionId: '1', importe: 70000.37, fecha: new Date('2026-11-30T18:00:00.000Z') },
+      { operacionId: '5', importe: 12.5, fecha: new Date('2026-11-30T19:00:00.000Z') },
+    ]);
+    const [yo, primera, segunda] = pedidos();
+    expect(yo.url).toBe('https://api.mercadopago.com/users/me');
+    expect(primera.url).toContain('/v1/payments/search?');
+    expect(primera.url).toContain('range=date_created');
+    expect(primera.url).toContain('offset=0');
+    expect(segunda.url).toContain('offset=100');
+    expect(primera.headers.authorization).toBe('Bearer token-plataforma');
+  });
 });

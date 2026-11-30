@@ -45,6 +45,12 @@ export type LineaFactura = {
   unique: true,
   where: `medio = 'MERCADOPAGO' AND referencia IS NOT NULL`,
 })
+// Una transferencia al alias verificada en MercadoPago (`mp:<operación>` en `referencia`) paga una
+// sola factura.
+@Index('facturas_saas_transferencia_mp', ['referencia'], {
+  unique: true,
+  where: `medio = 'TRANSFERENCIA' AND referencia LIKE 'mp:%'`,
+})
 export class FacturaSaas {
   @PrimaryGeneratedColumn('uuid')
   id: string;

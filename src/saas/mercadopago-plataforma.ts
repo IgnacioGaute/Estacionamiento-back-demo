@@ -7,6 +7,8 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { ZONA } from './estado-cuenta';
+import { esTransferenciaRecibida } from 'src/mercadopago/coincidencias';
+import type { TransferenciaRecibida } from './transferencia-plan';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
 import timezone from 'dayjs/plugin/timezone';
@@ -16,6 +18,9 @@ dayjs.extend(timezone);
 
 const API = 'https://api.mercadopago.com';
 const TIEMPO_LIMITE_MS = 12_000;
+// Las transferencias recibidas se buscan de a 100, hasta este tope: una lista incompleta es un
+// error, no «no hay nada».
+const MAXIMO_PAGOS = 500;
 
 // La sucursal y la caja del QR para pagar el plan, en la cuenta de la plataforma. Identificadores
 // fijos: se encuentran en MercadoPago sin guardarlos acá, y un alta que se cortó a la mitad se
@@ -459,6 +464,59 @@ export class MercadoPagoPlataforma {
       this.logger.warn(
         `No se pudo cancelar la orden ${id}: ${error instanceof Error ? error.message : error}`,
       ),
+    );
+  }
+
+  private usuario: string | null = null;
+
+  /** El id de la cuenta de la plataforma en MercadoPago (para saber qué cobró ella). */
+  async usuarioId() {
+    if (this.usuario) return this.usuario;
+    const yo = await this.llamar(`${API}/users/me`);
+    const id = yo?.id != null ? String(yo.id) : '';
+    if (!id)
+      throw new ServiceUnavailableException(
+        'MercadoPago no devolvió la cuenta de la plataforma. Probá de nuevo.',
+      );
+    this.usuario = id;
+    return id;
+  }
+
+  /**
+   * Las transferencias que recibió la cuenta de la plataforma (a su alias o CVU, o desde otra cuenta
+   * de MercadoPago) desde `desde`. Solo ingresos aprobados en pesos sin referencia nuestra: los
+   * cobros del link, del QR y del débito llevan la suya y no son transferencias. Usa la misma regla
+   * que la verificación por alias de las playas (src/mercadopago/coincidencias.ts).
+   */
+  async transferenciasRecibidas(desde: Date): Promise<TransferenciaRecibida[]> {
+    const cuenta = await this.usuarioId();
+    const pagos: any[] = [];
+    for (let offset = 0; offset < MAXIMO_PAGOS; offset += 100) {
+      const busqueda = new URLSearchParams({
+        sort: 'date_created',
+        criteria: 'desc',
+        range: 'date_created',
+        // Un minuto de margen para los relojes de MercadoPago y del servidor.
+        begin_date: new Date(desde.getTime() - 60_000).toISOString(),
+        end_date: new Date(Date.now() + 60_000).toISOString(),
+        limit: '100',
+        offset: String(offset),
+      });
+      const datos = await this.llamar(`${API}/v1/payments/search?${busqueda}`);
+      const pagina = (datos?.results ?? []) as any[];
+      pagos.push(...pagina);
+      const total = Number(datos?.paging?.total ?? pagos.length);
+      if (pagos.length >= total || pagina.length === 0)
+        return pagos
+          .filter((p) => esTransferenciaRecibida(p, cuenta))
+          .map((p) => ({
+            operacionId: String(p.id),
+            importe: Number(p.transaction_amount),
+            fecha: new Date(p.date_approved ?? p.date_created),
+          }));
+    }
+    throw new ServiceUnavailableException(
+      'Entraron demasiados pagos para revisarlos todos. Probá de nuevo más tarde.',
     );
   }
 

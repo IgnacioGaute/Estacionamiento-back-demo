@@ -60,6 +60,9 @@ db/user/password `estacionamiento_demo`/`admin`/`admin`). Env vars read at boot:
 los de Plate Recognizer de cada playa),
 `PLATAFORMA_DATOS_PAGO` / `PLATAFORMA_WHATSAPP` (opcionales: datos de transferencia y WhatsApp que ve una empresa
 en «Mi plan» para pagarle a la plataforma),
+`PLATAFORMA_ALIAS` y opcionales `PLATAFORMA_CVU` / `PLATAFORMA_TITULAR` (el alias de la cuenta de MercadoPago de la
+plataforma: con el token de la plataforma, habilitan pagar el plan por transferencia verificada sola; MercadoPago
+no informa el alias por la API),
 `MERCADOPAGO_PLATAFORMA_{ACCESS_TOKEN,PUBLIC_KEY,WEBHOOK_SECRET,WEBHOOK_URL}` y `PLATAFORMA_URL_FRONT` (la cuenta de
 MercadoPago donde la plataforma cobra el plan; otra aplicación que la de los QR de las empresas).
 

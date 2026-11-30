@@ -20,6 +20,11 @@ export type DebitoEstado = 'pending' | 'authorized' | 'paused' | 'cancelled';
 // queda desfasado de ellas. Lo único que corta el acceso sigue siendo `empresas.estado`, que la
 // tarea diaria pasa a SUSPENDIDA cuando vence la gracia.
 @Entity({ name: 'suscripciones' })
+// Dos pedidos de transferencia abiertos nunca tienen el mismo importe (los centavos los distinguen).
+@Index('suscripciones_transferencia_importe', ['transferenciaImporte'], {
+  unique: true,
+  where: '"transferenciaImporte" IS NOT NULL',
+})
 export class Suscripcion {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -102,6 +107,41 @@ export class Suscripcion {
   // plataforma). Se borra al asentar el pago o cuando vence.
   @Column('varchar', { length: 64, nullable: true })
   qrOrdenId: string | null;
+
+  // El pago por transferencia al alias de la plataforma que la empresa pidió y todavía no entró
+  // (ver src/saas/transferencia-plan.ts). El importe lleva centavos propios, distintos de los de
+  // cualquier otro pedido abierto: es lo que identifica a la empresa en la transferencia. Se borra
+  // al asentar el pago, cuando vence o cuando se paga por otro medio.
+  @Column('numeric', { precision: 12, scale: 2, nullable: true })
+  transferenciaImporte: string | null;
+
+  // Lo que se debe (pesos enteros) y desde qué día es el período que paga.
+  @Column('int', { nullable: true })
+  transferenciaBase: number | null;
+
+  @Column('date', { nullable: true })
+  transferenciaDesde: string | null;
+
+  @Column('timestamptz', { nullable: true })
+  transferenciaBuscarDesde: Date | null;
+
+  @Column('timestamptz', { nullable: true })
+  transferenciaVence: Date | null;
+
+  // ESPERANDO o REVISION (dos transferencias del mismo importe, o una sin los centavos: la confirma
+  // el super admin registrando el pago a mano).
+  @Column('varchar', { length: 20, nullable: true })
+  transferenciaEstado: 'ESPERANDO' | 'REVISION' | null;
+
+  // En revisión: las operaciones de MercadoPago que podrían ser el pago.
+  @Column('jsonb', { nullable: true })
+  transferenciaOperaciones: string[] | null;
+
+  // Los pedidos cerrados en la última semana (pagados, cancelados, vencidos…): sus centavos no se le
+  // dan a otro pedido, y una transferencia que igual llegue por ese importe se marca para el super
+  // admin en vez de pagarle el plan a otra empresa.
+  @Column('jsonb', { default: () => "'[]'::jsonb" })
+  transferenciasCerradas: unknown[];
 
   // Cada cuánto paga (`periodos_pago.codigo`). Los meses y el descuento se congelan al asignarlo,
   // como el precio pactado de cada playa: cambiar el catálogo no le cambia la cuenta a nadie.
