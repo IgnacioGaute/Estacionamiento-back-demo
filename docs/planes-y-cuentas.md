@@ -172,9 +172,10 @@ landing» apagado) deja de mostrarse. Lo pactado con cada playa no cambia.
 - Administrador: `/admin/plan` («Mi plan»), con las tarjetas de la landing y su plan resaltado.
   Datos de transferencia y WhatsApp desde `PLATAFORMA_DATOS_PAGO` y `PLATAFORMA_WHATSAPP`.
 - Administrador: `/admin/plan/pagar`, a donde lleva el aviso: importe, qué cubre, vencimiento o
-  atraso y las formas de pago: débito automático, transferencia al alias verificada (si está
-  `PLATAFORMA_ALIAS`), MercadoPago y QR. Sin MercadoPago configurado, transferencia a mano con
-  `PLATAFORMA_DATOS_PAGO`. Con el débito
+  atraso y las formas de pago. Con `PLATAFORMA_ALIAS` (y el token), la transferencia al alias
+  verificada es la **única** que se ofrece (un débito ya activo se sigue mostrando para darlo de
+  baja); sin alias, débito automático, MercadoPago y QR. Sin MercadoPago configurado, transferencia
+  a mano con `PLATAFORMA_DATOS_PAGO`. Con el débito
   activo, la franja no recuerda vencimientos: solo avisa si MercadoPago no pudo cobrar.
 - Todos: una franja fina bajo la barra superior, en todas las pantallas, cuando la prueba o el mes
   vencen en 3 días o menos (se puede cerrar por la sesión), cuando terminó la prueba, cuando el
