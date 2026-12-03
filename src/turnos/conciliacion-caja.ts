@@ -46,7 +46,7 @@ export async function conciliacionCaja(manager: EntityManager, turno: Turno) {
 // uno por uno contra la cuenta; el QR y el alias detectado solo no aparecen.
 export type CobroSinVerificar = { id: string; tipo: 'TRANSFERENCIA' | 'ALIAS_ELEGIDA'; importe: number; hora: string; concepto: string; operador: string };
 
-async function cobrosSinVerificar(manager: EntityManager, turno: Turno): Promise<CobroSinVerificar[]> {
+export async function cobrosSinVerificar(manager: EntityManager, turno: Turno): Promise<CobroSinVerificar[]> {
   const filas: (Omit<CobroSinVerificar, 'importe'> & { importe: string | number })[] = await manager.query(`
     WITH turnos_caja AS (
       SELECT id, "fechaApertura", "fechaCierre", "usuarioAperturaId" FROM turnos
@@ -93,7 +93,7 @@ async function cobrosSinVerificar(manager: EntityManager, turno: Turno): Promise
 // Las salidas de los turnos de esta caja que conviene revisar antes de explicar una diferencia:
 // descuento de todo el importe, un cobro de una estadía de 0 a 2 minutos y una patente que vuelve
 // a entrar enseguida después de salir (una salida cargada como entrada, un auto cobrado dos veces).
-async function estadiasParaRevisar(manager: EntityManager, turno: Turno): Promise<EstadiaParaRevisar[]> {
+export async function estadiasParaRevisar(manager: EntityManager, turno: Turno): Promise<EstadiaParaRevisar[]> {
   const filas: { id: string; patente: string | null; minutos: number; cobrado: string; descuento: string; salida: string; reingreso: string | null }[] = await manager.query(`
     WITH turnos_caja AS (
       SELECT id FROM turnos WHERE ($1::uuid IS NOT NULL AND "cashSessionId" = $1) OR id = $2

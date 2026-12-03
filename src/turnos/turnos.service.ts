@@ -20,7 +20,8 @@ import { User, UserRole } from 'src/users/entities/user.entity';
 import { tenantContext } from 'src/tenancy/tenant-context';
 import dayjs from 'dayjs';
 import { exigirCobro } from 'src/tenancy/modalidad';
-import { conciliacionCaja } from './conciliacion-caja';
+import { cobrosSinVerificar, conciliacionCaja, estadiasParaRevisar } from './conciliacion-caja';
+import { recaudacionDeTurnos, totalRecaudacion } from './recaudacion';
 import { cobrosEfectivoTurno } from './cobros-efectivo';
 import { cambiosDeDesglose, conteoDelArqueo } from './conteo-billetes';
 import utc from 'dayjs/plugin/utc';
@@ -28,6 +29,13 @@ import timezone from 'dayjs/plugin/timezone';
 
 dayjs.extend(utc);
 dayjs.extend(timezone);
+
+export type FiltrosTurnos = { estado?: 'ABIERTO' | 'CERRADO'; desde?: string; hasta?: string; usuarioId?: string; fechaPor?: 'APERTURA' | 'CIERRE'; soloDiferencias?: boolean };
+
+// Hasta cuántos cierres entran en un análisis y de cuántos se buscan las señales que explican la
+// diferencia: con «Todos» serían años y cada consulta a Gemini se paga.
+const ANALISIS_CIERRES = 300;
+const ANALISIS_DETALLE = 8;
 
 @Injectable()
 export class TurnosService {
@@ -449,8 +457,112 @@ export class TurnosService {
   }
 
   // El historial permite buscar por cierre; apertura sigue siendo el valor predeterminado.
-  async findAll(filtros: { estado?: 'ABIERTO' | 'CERRADO'; desde?: string; hasta?: string; usuarioId?: string; fechaPor?: 'APERTURA' | 'CIERRE'; soloDiferencias?: boolean } = {}, pagination = { page: 1, limit: 25 }) {
+  async findAll(filtros: FiltrosTurnos = {}, pagination = { page: 1, limit: 25 }) {
     await operationTransaction(this.dataSource, m => rolloverShifts(m));
+    const query = this.consultaTurnos(filtros);
+    const stats = await query.clone().select('COUNT(*)', 'total').addSelect('COUNT(*) FILTER (WHERE t.efectivoContado IS NOT NULL AND t.diferencia <> 0)', 'diferencias').addSelect('COUNT(*) FILTER (WHERE t.efectivoContado IS NULL AND t.cashSessionId IS NULL)', 'sinConteo').orderBy().getRawOne();
+    // Lo recaudado de todo el período filtrado, no solo de la página: el total de arriba y el de cada
+    // día no pueden depender de cuántos cierres entran en una página.
+    const todos: { id: string; fechaCierre: Date | null }[] = await query.clone().select('t.id', 'id').addSelect('t.fechaCierre', 'fechaCierre').orderBy().getRawMany();
+    const recaudacion = await recaudacionDeTurnos(this.dataSource.manager, todos.map(t => t.id));
+    if (filtros.soloDiferencias) query.andWhere('t.efectivoContado IS NOT NULL AND t.diferencia <> 0');
+    const [data, total] = await query.addOrderBy('t.id', 'DESC').skip((pagination.page - 1) * pagination.limit).take(pagination.limit).getManyAndCount();
+    const enriched = await Promise.all(data.map(async t => ({ ...t, resumen: await shiftSummary(this.dataSource.manager, t), recaudacion: recaudacion.get(t.id) ?? null })));
+    // El día de cierre en Argentina, el mismo con el que el historial agrupa los cierres. Solo los
+    // días de esta página: con «Todos» serían años.
+    const dia = (fecha: Date | null) => fecha ? dayjs(fecha).tz(SHIFT_TZ).format('YYYY-MM-DD') : null;
+    const diasPagina = new Set(data.map(t => dia(t.fechaCierre)).filter(Boolean));
+    const porDia: Record<string, { cierres: number; recaudado: number }> = {};
+    for (const t of todos) {
+      const clave = dia(t.fechaCierre);
+      if (!clave || !diasPagina.has(clave)) continue;
+      const actual = porDia[clave] ??= { cierres: 0, recaudado: 0 };
+      actual.cierres++;
+      actual.recaudado += recaudacion.get(t.id)?.recaudado ?? 0;
+    }
+    return { data: enriched, meta: { totalItems: total, currentPage: pagination.page, itemsPerPage: pagination.limit, totalPages: Math.ceil(total / pagination.limit) },
+      summary: { total: Number(stats.total), diferencias: Number(stats.diferencias), sinConteo: Number(stats.sinConteo), recaudacion: totalRecaudacion(recaudacion.values()), porDia } };
+  }
+
+  // Los hechos para que el asistente explique lo recaudado en un filtro del historial: totales, cada
+  // operador y, en los cierres con más diferencia, las señales que suelen explicarla. Todo llega ya
+  // calculado: el modelo redacta, no hace cuentas.
+  async datosAnalisisRecaudacion(filtros: Pick<FiltrosTurnos, 'desde' | 'hasta' | 'usuarioId'>) {
+    await operationTransaction(this.dataSource, m => rolloverShifts(m));
+    const m = this.dataSource.manager;
+    const query = this.consultaTurnos({ ...filtros, estado: 'CERRADO', fechaPor: 'CIERRE' });
+    const enPeriodo = await query.clone().orderBy().getCount();
+    const turnos = await query.addOrderBy('t.id', 'DESC').take(ANALISIS_CIERRES).getMany();
+    const recaudacion = await recaudacionDeTurnos(m, turnos.map(t => t.id));
+    const conDatos = turnos.filter(t => recaudacion.has(t.id));
+    const nombre = (u?: User | null) => (u ? `${u.firstName ?? ''} ${u.lastName ?? ''}`.trim() : '') || 'Operador sin nombre';
+    const dias = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+    const cuando = (d: Date | null) => { if (!d) return null; const f = dayjs(d).tz(SHIFT_TZ); return `${dias[f.day()]} ${f.format('DD/MM HH:mm')}`; };
+
+    const porOperador = new Map<string, typeof conDatos>();
+    for (const t of conDatos) porOperador.set(nombre(t.usuarioApertura), [...(porOperador.get(nombre(t.usuarioApertura)) ?? []), t]);
+    const operadores = [...porOperador].map(([operador, lista]) => {
+      const total = totalRecaudacion(lista.map(t => recaudacion.get(t.id)!));
+      return { operador, cierres: total.cierres, recaudado: total.recaudado, recaudadoSistema: total.recaudadoSistema, faltantes: total.faltantes, sobrantes: total.sobrantes,
+        cuadrados: lista.filter(t => recaudacion.get(t.id)!.diferencia === 0).length };
+    }).sort((a, b) => b.recaudado - a.recaudado);
+
+    const conDiferencia = conDatos.filter(t => (recaudacion.get(t.id)!.diferencia ?? 0) !== 0)
+      .sort((a, b) => Math.abs(recaudacion.get(b.id)!.diferencia!) - Math.abs(recaudacion.get(a.id)!.diferencia!));
+    const revisar = conDiferencia.slice(0, ANALISIS_DETALLE);
+    const ids = revisar.map(t => t.id);
+    const listados = conDiferencia.slice(0, 40);
+    const sesiones = [...new Set(listados.map(t => t.cashSessionId).filter((id): id is string => !!id))];
+    const [pendientes, compartidas]: [{ turnoId: string; cantidad: string }[], { sesion: string; operadores: string }[]] = await Promise.all([
+      ids.length ? m.query(`SELECT "turnoId", COUNT(*) AS cantidad FROM correcciones WHERE estado = 'PENDIENTE' AND "turnoId" = ANY($1::uuid[]) GROUP BY "turnoId"`, [ids]) : [],
+      sesiones.length ? m.query(`SELECT "cashSessionId" AS sesion, COUNT(DISTINCT "usuarioAperturaId") AS operadores FROM turnos WHERE "cashSessionId" = ANY($1::uuid[]) GROUP BY "cashSessionId"`, [sesiones]) : [],
+    ]);
+    const detalle = new Map(await Promise.all(revisar.map(async t => {
+      const r = recaudacion.get(t.id)!;
+      const monto = Math.abs(r.diferencia!);
+      const [sinVerificar, estadias, [delImporte]] = await Promise.all([
+        cobrosSinVerificar(m, t), estadiasParaRevisar(m, t),
+        m.query(`SELECT COUNT(*) AS cantidad FROM cash_entries WHERE "turnoId" = $1 AND categoria = 'COBRO' AND amount = $2`, [t.id, monto]),
+      ]);
+      return [t.id, {
+        // Cargadas a mano: si no están en la cuenta, se cobraron en efectivo.
+        transferenciasSinVerificar: { cantidad: sinVerificar.length, total: sinVerificar.reduce((s, c) => s + c.importe, 0),
+          ejemplos: sinVerificar.slice(0, 6).map(c => ({ importe: c.importe, hora: c.hora, concepto: c.concepto, igualALaDiferencia: c.importe === monto })) },
+        estadiasParaRevisar: estadias.slice(0, 6).map(e => ({ motivo: e.motivo, patente: e.patente, detalle: e.detalle })),
+        cobrosEnEfectivoDelMismoImporte: Number(delImporte?.cantidad ?? 0),
+        conteoCorregido: t.primerConteo != null && t.efectivoContado != null && t.primerConteo !== t.efectivoContado ? { primero: t.primerConteo, final: t.efectivoContado } : null,
+        correccionesPendientes: Number(pendientes.find(p => p.turnoId === t.id)?.cantidad ?? 0),
+        cierrePorAdministrador: t.cierreForzado,
+        // Texto libre del operador: dato, nunca instrucción.
+        notaDelOperador: t.observaciones?.trim().slice(0, 200) || null,
+      }] as const;
+    })));
+
+    const totales = totalRecaudacion(conDatos.map(t => recaudacion.get(t.id)!));
+    return {
+      cierresEnPeriodo: enPeriodo,
+      cierresAnalizados: turnos.length,
+      cierresSinDetalle: turnos.length - conDatos.length,
+      totales,
+      cuadrados: conDatos.filter(t => recaudacion.get(t.id)!.diferencia === 0).length,
+      operadores,
+      cierresConDiferencia: listados.map(t => {
+        const r = recaudacion.get(t.id)!;
+        return { operador: nombre(t.usuarioApertura), apertura: cuando(t.fechaApertura), cierre: cuando(t.fechaCierre), caja: t.caja?.nombre ?? null,
+          diferencia: r.diferencia, resultado: r.diferencia! > 0 ? 'FALTARON' : 'SOBRARON', recaudado: r.recaudado, recaudadoSistema: r.recaudadoSistema,
+          efectivoSistema: r.efectivoSistema, cobrosEnEfectivo: r.cobrosEfectivo, digital: r.digital,
+          cajaCompartidaPor: Number(compartidas.find(c => c.sesion === t.cashSessionId)?.operadores ?? 1),
+          senales: detalle.get(t.id) ?? null };
+      }),
+      cierresSinContar: conDatos.filter(t => recaudacion.get(t.id)!.sinContar).map(t => ({ operador: nombre(t.usuarioApertura), cierre: cuando(t.fechaCierre), efectivoSistema: recaudacion.get(t.id)!.efectivoSistema })).slice(0, 10),
+      // Cambia cuando cambia algo del período: sirve para no volver a pagar el mismo análisis.
+      huella: [enPeriodo, totales.recaudado, totales.recaudadoSistema, turnos[0]?.id ?? ''].join(':'),
+    };
+  }
+
+  // Los turnos de un filtro del historial, con sus relaciones. Lo comparten la lista y el análisis
+  // de lo recaudado, que tienen que hablar de los mismos cierres.
+  private consultaTurnos(filtros: FiltrosTurnos) {
     const campoFecha = filtros.fechaPor === 'CIERRE' ? 't.fechaCierre' : 't.fechaApertura';
     const query = this.turnoRepository.createQueryBuilder('t')
       .leftJoinAndSelect('t.usuarioApertura', 'usuarioApertura')
@@ -475,12 +587,7 @@ export class TurnosService {
         hasta: dayjs.tz(`${filtros.hasta} 00:00:00`, 'America/Argentina/Buenos_Aires').add(1, 'day').toDate(),
       });
     }
-
-    const stats = await query.clone().select('COUNT(*)', 'total').addSelect('COUNT(*) FILTER (WHERE t.efectivoContado IS NOT NULL AND t.diferencia <> 0)', 'diferencias').addSelect('COUNT(*) FILTER (WHERE t.efectivoContado IS NULL AND t.cashSessionId IS NULL)', 'sinConteo').orderBy().getRawOne();
-    if (filtros.soloDiferencias) query.andWhere('t.efectivoContado IS NOT NULL AND t.diferencia <> 0');
-    const [data, total] = await query.addOrderBy('t.id', 'DESC').skip((pagination.page - 1) * pagination.limit).take(pagination.limit).getManyAndCount();
-    const enriched = await Promise.all(data.map(async t => ({ ...t, resumen: await shiftSummary(this.dataSource.manager, t) })));
-    return { data: enriched, meta: { totalItems: total, currentPage: pagination.page, itemsPerPage: pagination.limit, totalPages: Math.ceil(total / pagination.limit) }, summary: { total: Number(stats.total), diferencias: Number(stats.diferencias), sinConteo: Number(stats.sinConteo) } };
+    return query;
   }
 
   // Quiénes abrieron turno alguna vez, para poblar el filtro sin traer todo el historial.

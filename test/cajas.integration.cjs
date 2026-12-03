@@ -933,6 +933,29 @@ test('cierre con diferencia: pide motivo con código y acepta «No sé el motivo
   const closed = await shifts.close(t.id, user.id, { ...sinMotivo, observaciones: 'No sé el motivo' });
   assert.equal(closed.diferencia, 500);
   assert.equal(closed.observaciones, 'No sé el motivo');
+
+  // Historial: lo recaudado sale de lo que contó el operador (cobró 1.000, faltaron 500), y el total
+  // del período y el de cada día suman lo mismo que los turnos, sin depender de la paginación.
+  const historial = await shifts.findAll({ estado: 'CERRADO', fechaPor: 'CIERRE' }, { page: 1, limit: 500 });
+  const fila = historial.data.find(x => x.id === t.id);
+  assert.deepEqual({ efectivo: fila.recaudacion.efectivo, recaudado: fila.recaudacion.recaudado, sistema: fila.recaudacion.recaudadoSistema, contado: fila.recaudacion.contado },
+    { efectivo: 500, recaudado: 500, sistema: 1000, contado: true });
+  const conDatos = historial.data.filter(x => x.recaudacion);
+  assert.equal(historial.summary.recaudacion.cierres, conDatos.length);
+  assert.equal(historial.summary.recaudacion.recaudado, conDatos.reduce((s, x) => s + x.recaudacion.recaudado, 0));
+  assert.equal(Object.values(historial.summary.porDia).reduce((s, d) => s + d.recaudado, 0), historial.summary.recaudacion.recaudado);
+  const pagina = await shifts.findAll({ estado: 'CERRADO', fechaPor: 'CIERRE' }, { page: 1, limit: 1 });
+  assert.equal(pagina.summary.recaudacion.recaudado, historial.summary.recaudacion.recaudado);
+  assert.equal(Object.keys(pagina.summary.porDia).length, 1);
+  assert.equal(pagina.data[0].recaudacion?.recaudado ?? null, historial.data[0].recaudacion?.recaudado ?? null);
+
+  // Los datos del análisis con IA: el cierre con diferencia lleva sus señales y la nota del operador.
+  const datos = await shifts.datosAnalisisRecaudacion({});
+  const analizado = datos.cierresConDiferencia.find(c => c.diferencia === 500 && c.senales?.notaDelOperador === 'No sé el motivo');
+  assert.ok(analizado, 'el cierre con faltante entra al análisis');
+  assert.equal(analizado.resultado, 'FALTARON');
+  assert.equal(analizado.senales.transferenciasSinVerificar.cantidad, 0);
+  assert.equal(datos.totales.recaudado, historial.summary.recaudacion.recaudado);
 });
 
 test('acreditación tardía: conserva el turno que inició el pago aunque haya otro abierto', async () => {

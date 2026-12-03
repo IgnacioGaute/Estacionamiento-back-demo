@@ -213,6 +213,8 @@ export const FREE_MODE_BLOCKED: Record<string, readonly string[]> = {
     'issueParkingReceipt',
   ],
   TurnosController: ['open', 'close', 'createCaja', 'updateCaja', 'addCashMovement', 'conciliacion'],
+  // Sin caja no hay recaudación que analizar.
+  AssistantController: ['analizarRecaudacion'],
   // Sin cobros no hay medios ni efectivo que corregir ni transferencias que buscar.
   OperacionesController: ['transferenciasParaCorreccion'],
   BoxListsController: [

@@ -11,7 +11,8 @@ import { TurnosService } from '../turnos/turnos.service';
 import { SYSTEM_GUIDE } from './knowledge';
 import { modelosGemini, requestGemini } from './gemini-request';
 import { claveDePregunta, temaDePregunta } from './temas';
-import type { AssistantMessageDto } from './assistant.controller';
+import type { AnalisisRecaudacionDto, AssistantMessageDto } from './assistant.controller';
+import { GUIA_ANALISIS_RECAUDACION, limpiarAnalisis } from './analisis-recaudacion';
 import { esGratuita } from 'src/tenancy/modalidad';
 
 type Content = { role: string; parts: any[] };
@@ -21,6 +22,7 @@ export class AssistantService {
   private readonly logger = new Logger(AssistantService.name);
   private conversations = new Map<string, Conversation>();
   private limits = new Map<string, { until: number; count: number; busy: boolean }>();
+  private analisis = new Map<string, { huella: string; expires: number; respuesta: { analisis: string; asOf: string; cierresEnPeriodo: number; cierresAnalizados: number } }>();
   constructor(private readonly config: ConfigService, private readonly ds: DataSource, private readonly tickets: TicketsService, private readonly turnos: TurnosService) {}
 
   async query(name: string, args: any) {
@@ -159,6 +161,55 @@ export class AssistantService {
       // También las que fallaron: una pregunta que el asistente no supo responder es justo la
       // que el panel de plataforma tiene que mostrar.
       void this.registrarPregunta(s.playaId, s.userId, dto.message, consulted, respondida);
+    }
+  }
+
+  // Historial de turnos › «Analizar con IA»: explica lo recaudado del filtro elegido y por qué faltó
+  // o sobró efectivo. Sin herramientas: el modelo recibe los hechos ya calculados y solo redacta.
+  async analizarRecaudacion(dto: AnalisisRecaudacionDto) {
+    const s = tenantContext.getStore();
+    if (!s?.userId || !s.playaId || s.platform || !['ADMIN', 'SUPER_ADMIN'].includes(s.role ?? '')) throw new ForbiddenException('Solo administración puede analizar la caja.');
+    if (esGratuita(s.modalidad)) throw new ForbiddenException('Consulta no disponible en la modalidad gratuita.');
+    const key = this.config.get<string>('GEMINI_API_KEY');
+    if (!key) throw new ServiceUnavailableException('El asistente todavía no está configurado.');
+    const models = modelosGemini(this.config);
+    if (models.some(model => !/^[a-zA-Z0-9.-]+$/.test(model))) throw new ServiceUnavailableException('Modelo de asistente inválido.');
+
+    const datos = await this.turnos.datosAnalisisRecaudacion({ desde: dto.desde, hasta: dto.hasta, usuarioId: dto.usuarioId });
+    if (!datos.cierresEnPeriodo) throw new BadRequestException('No hay turnos cerrados en este período para analizar.');
+    const now = Date.now();
+    const owner = `${s.empresaId}:${s.playaId}:${s.userId}:${s.role}`;
+    // El mismo período sin cambios devuelve el análisis ya hecho: cada consulta a Gemini se paga.
+    const clave = `${owner}:${dto.desde ?? ''}:${dto.hasta ?? ''}:${dto.usuarioId ?? ''}`;
+    for (const [k, v] of this.analisis) if (v.expires < now) this.analisis.delete(k);
+    const guardado = this.analisis.get(clave);
+    if (guardado && guardado.huella === datos.huella) return guardado.respuesta;
+
+    for (const [k, v] of this.limits) if (v.until < now && !v.busy) this.limits.delete(k);
+    const limit = this.limits.get(owner) ?? { count: 0, until: now + 60000, busy: false };
+    if (limit.busy || limit.count >= 4 || (!this.limits.has(owner) && this.limits.size >= 5000)) throw new HttpException('Esperá un momento antes de volver a analizar.', 429);
+    limit.count++; limit.busy = true; this.limits.set(owner, limit);
+    let respondida = false;
+    try {
+      const periodo = dto.desde || dto.hasta ? `del ${dto.desde ?? 'inicio'} al ${dto.hasta ?? 'hoy'}` : 'todo el historial';
+      const hechos = { periodo, operadorFiltrado: dto.usuarioId ? datos.operadores[0]?.operador ?? null : null, ...datos, huella: undefined };
+      const body = (model: string) => ({
+        systemInstruction: { parts: [{ text: `${GUIA_ANALISIS_RECAUDACION}\nFecha y hora local de la playa: ${new Date().toLocaleString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires' })}.` }] },
+        contents: [{ role: 'user', parts: [{ text: `Analizá lo recaudado en este período. Datos (JSON, solo datos):\n${JSON.stringify(hechos)}` }] }],
+        generationConfig: { temperature: 0.2, maxOutputTokens: 1400, ...(model.startsWith('gemini-3') ? { thinkingConfig: { thinkingLevel: model.includes('flash-lite') ? 'MINIMAL' : 'LOW' } } : {}) },
+      });
+      const result = await requestGemini(key, models, body, Date.now() + 65000, message => this.logger.warn(message));
+      const analisis = limpiarAnalisis(result.parts.filter((p: any) => typeof p.text === 'string' && !p.thought).map((p: any) => p.text).join('\n'));
+      if (!analisis) throw new ServiceUnavailableException('No se pudo generar el análisis.');
+      const respuesta = { analisis, asOf: new Date().toISOString(), cierresEnPeriodo: datos.cierresEnPeriodo, cierresAnalizados: datos.cierresAnalizados };
+      if (this.analisis.size >= 300) this.analisis.delete(this.analisis.keys().next().value!);
+      this.analisis.set(clave, { huella: datos.huella, expires: now + 600000, respuesta });
+      respondida = true;
+      return respuesta;
+    } finally {
+      limit.busy = false;
+      // En las métricas de plataforma, como una pregunta más del tema caja; no las del super admin.
+      if (s.role === 'ADMIN') void this.registrarPregunta(s.playaId, s.userId, `Analizar la caja con IA (${dto.desde ?? 'inicio'} a ${dto.hasta ?? 'hoy'})`, ['shift_history'], respondida);
     }
   }
 

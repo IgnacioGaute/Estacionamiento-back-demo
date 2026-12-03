@@ -1,7 +1,13 @@
 import { Body, Controller, HttpCode, Post, Res } from '@nestjs/common';
 import type { Response } from 'express';
-import { IsOptional, IsString, IsUUID, MaxLength, MinLength } from 'class-validator';
+import { IsOptional, IsString, IsUUID, Matches, MaxLength, MinLength } from 'class-validator';
 import { AssistantService } from './assistant.service';
+// El mismo filtro que el historial de turnos (fechas de cierre YYYY-MM-DD en hora de Argentina).
+export class AnalisisRecaudacionDto {
+  @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) desde?: string;
+  @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) hasta?: string;
+  @IsOptional() @IsUUID() usuarioId?: string;
+}
 export class AssistantMessageDto {
   @IsString() @MinLength(1) @MaxLength(1500) message: string;
   @IsOptional() @IsString() @MaxLength(160) screen?: string;
@@ -13,6 +19,9 @@ export class AssistantController {
   constructor(private readonly assistant: AssistantService) {}
 
   @Post('chat') @HttpCode(200) chat(@Body() dto: AssistantMessageDto) { return this.assistant.chat(dto); }
+
+  // Solo administración: no está en OPERATOR_ENDPOINTS.
+  @Post('recaudacion') @HttpCode(200) analizarRecaudacion(@Body() dto: AnalisisRecaudacionDto) { return this.assistant.analizarRecaudacion(dto); }
 
   /**
    * Misma consulta, pero devolviendo el texto a medida que Gemini lo genera. El

@@ -95,6 +95,14 @@ El historial administrativo, el pie de la planilla del operador y su PDF muestra
 
 Las salidas se atribuyen al operador que las registra, también cuando no hay cobro. La cantidad de vehículos dentro es una fotografía de toda la playa al abrir y cerrar; no se suma entre operadores. El arqueo corresponde a toda la caja compartida y solo aparece en su cierre final. El corte automático muestra saldo esperado pendiente de verificar, nunca un arqueo o una entrega física inventada.
 
+### Lo recaudado según lo contado
+
+Para la administración es más confiable lo que contó el operador que lo que registró el sistema. `GET /turnos` agrega a cada turno cerrado `recaudacion` (`src/turnos/recaudacion.ts`): `efectivo` es el efectivo cobrado del turno (el mismo criterio que `efectivoCobrado` del resumen) menos la `diferencia` del arqueo (faltó: resta; sobró: suma); `recaudado` suma Mercado Pago (alias y QR) y transferencias tal como los registró el sistema, porque no se cuentan en la caja; `recaudadoSistema` es la misma suma sin la diferencia. Sin arqueo propio (corte de las 00:00 que cerró la caja sin contar, o un turno que dejó la caja compartida abierta) el efectivo es el del sistema; `sinContar` marca solo el primer caso. En una caja compartida la diferencia es de toda la caja y se imputa a quien la cerró: el total del período sigue siendo exacto. Los turnos abiertos (arqueo ciego) y los del esquema anterior, sin `fechaOperativa`, no traen `recaudacion`.
+
+`summary.recaudacion` suma todo el filtro, no solo la página (cierres, recaudado, recaudado según el sistema, efectivo, efectivo sin contar, medios digitales, faltantes y sobrantes con monto y cantidad de turnos), y `summary.porDia` da cierres y recaudado de cada día de cierre (hora de Argentina) que aparece en la página, completo aunque sus cierres sigan en otra página. Caja → Historial muestra arriba «Recaudado en …», el subtotal de cada día y, en cada turno, «Recaudó» como única cifra de la fila; si hubo diferencia, lo que registró el sistema va junto a «Faltaron»/«Sobraron». El detalle de cada turno no cambia.
+
+**Analizar con IA** (`POST /assistant/recaudacion`, solo administración: no está en `OPERATOR_ENDPOINTS`; bloqueado en modalidad gratuita) recibe el mismo filtro (`desde`, `hasta`, `usuarioId`). `TurnosService.datosAnalisisRecaudacion` arma los hechos con los cierres más recientes del filtro (hasta 300): totales, cada operador y los cierres con diferencia (hasta 40); de los 8 con más diferencia agrega las señales de la conciliación (transferencias cargadas a mano sin verificar, «Para revisar»), cobros en efectivo del mismo importe que la diferencia, conteo corregido, correcciones pendientes, cierre por administración y la nota del operador (texto libre, enviado como dato). Gemini los recibe sin herramientas y solo redacta (`src/assistant/analisis-recaudacion.ts`): sobrante = entró efectivo no registrado como efectivo; faltante = se registró como efectivo algo que no entró o salió plata sin registrar; por defecto, error de registro del operador. Se envían a Google los nombres de los operadores, patentes de las señales y la nota. El mismo filtro sin cambios devuelve el análisis guardado por 10 minutos (por usuario, en memoria del proceso) y comparte el límite de consultas del asistente.
+
 Los registros históricos anteriores conservan sus datos y no reciben un detalle de retiros o vehículos que antes no se guardaba. Los pagos externos confirmados tarde conservan el turno que inició el cobro. Las operaciones sin conexión conservan la fecha real y el tramo de su jornada; completan los cortes automáticos, pero no alteran un arqueo final ya contado.
 
 ## Contratos
@@ -105,7 +113,8 @@ Los registros históricos anteriores conservan sus datos y no reciben un detalle
 - POST /turnos/sesiones/:id/movimientos: aporte o retiro con saldo esperado y motivo; exclusivo de administración.
 - POST /turnos/open: caja, fondo, cambio agregado y referencia a sesión anterior o sesión activa.
 - PATCH /turnos/:id/close: cerrarCaja=false para participante; cerrarCaja=true y arqueo para último operador.
-- GET /turnos y GET /turnos/operadores: historial y filtros de administración.
+- GET /turnos y GET /turnos/operadores: historial y filtros de administración; cada turno cerrado trae `recaudacion` y `summary` trae `recaudacion` y `porDia`.
+- POST /assistant/recaudacion: análisis con IA de lo recaudado en el filtro del historial; exclusivo de administración.
 
 ## Compatibilidad y despliegue
 
