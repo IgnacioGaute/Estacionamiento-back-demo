@@ -181,6 +181,13 @@ Compiten por una transferencia, además de los intentos abiertos, los cancelados
 hasta 30 minutos después de cerrarse: así un pago tardío no se le da al cobro siguiente del mismo importe. Un intento
 confirmado no compite.
 
+Un intento que sigue abierto pasada su espera (**abandonado**: se cerró la pantalla, el auto se cobró de otra forma y
+nadie lo volvió a consultar, así que nunca pasó a `VENCIDO`) compite como si hubiera vencido en `venceEl`: solo por
+lo que entre hasta 30 minutos después. Tampoco alarga la lectura a MercadoPago. Antes competía para siempre: el
+04/12/2026 dos cobros de $ 7.000 abandonados mandaron a revisión los $ 7.000 siguientes y escondieron las
+transferencias hechas antes de abrir el cobro («Buscando» sin fin). Al cerrarse (vencido, cancelado o pagado por
+otro medio), `cerradoEl` es como mucho `venceEl`, así un abandonado que se reabre horas después no vuelve a reclamar.
+
 Nunca se confirma solo: un intento en revisión, una transferencia que ya estuvo en revisión, ni un intento
 cancelado, vencido o ya pagado por otro medio.
 

@@ -37,6 +37,9 @@ export interface IntentoParaDecidir {
     | 'PAGADO_OTRO_MEDIO';
   buscarDesde: Date;
   cerradoEl: Date | null;
+  // Hasta cuándo esperaba. Un cobro que quedó abierto sin que nadie lo mire (se cerró la pantalla y
+  // el auto se cobró de otra forma) nunca pasa a VENCIDO: para competir cuenta como cerrado acá.
+  venceEl?: Date;
   // Para las transferencias anteriores: de qué estadía es y cuándo se abrió.
   registrationId?: string;
   tipo?: string;
@@ -53,6 +56,16 @@ export type Decision =
     };
 
 const mismoImporte = (a: number, b: number) => Math.abs(a - b) < 0.005;
+
+// Hasta cuándo un cobro reclama transferencias: lo que entre hasta la gracia después de cerrarse o,
+// si sigue abierto, después de terminar su espera. Un cobro abandonado (ESPERANDO o REVISION que
+// nadie vuelve a consultar) competía para siempre por todas las transferencias de su importe: cada
+// cobro siguiente de ese importe pasaba a revisión o, si el cliente transfirió antes de abrirlo, se
+// quedaba buscando sin ofrecerla nunca (04/12/2026, dos cobros de $ 7.000 abandonados en una playa).
+function reclamaHasta(i: IntentoParaDecidir): number | null {
+  const fin = i.cerradoEl ?? i.venceEl ?? null;
+  return fin == null ? null : fin.getTime() + GRACIA_PAGO_TARDIO_MS;
+}
 
 const nombreCompleto = (persona: any) =>
   [persona?.first_name, persona?.last_name]
@@ -164,7 +177,8 @@ export function esTransferenciaRecibida(p: any, mpUserId: string): boolean {
  * Si un intento compite por una transferencia: mismo importe y moneda, y estaba buscando cuando se
  * hizo. Un intento confirmado ya tiene la suya y no compite. Uno cancelado, vencido o pagado por
  * otro medio compite (sin poder recibirla) por lo que entre hasta GRACIA_PAGO_TARDIO_MS después de
- * cerrarse: si no, un pago tardío se le daría al cobro siguiente del mismo importe.
+ * cerrarse: si no, un pago tardío se le daría al cobro siguiente del mismo importe. Uno que sigue
+ * abierto pasada su espera (abandonado) compite igual que si hubiera vencido en `venceEl`.
  */
 export function compite(
   i: IntentoParaDecidir,
@@ -174,10 +188,8 @@ export function compite(
   if (!mismoImporte(i.importe, t.importe) || i.moneda !== t.moneda)
     return false;
   if (t.fechaOperacion.getTime() < i.buscarDesde.getTime()) return false;
-  if (i.cerradoEl == null) return true;
-  return (
-    t.fechaOperacion.getTime() <= i.cerradoEl.getTime() + GRACIA_PAGO_TARDIO_MS
-  );
+  const hasta = reclamaHasta(i);
+  return hasta == null || t.fechaOperacion.getTime() <= hasta;
 }
 
 /**
@@ -215,10 +227,8 @@ export function esAnteriorElegible(
     if (compite(i, t)) return true;
     const desde = (i.createdAt ?? i.buscarDesde).getTime() - ANTERIORES_MS;
     if (momento < desde) return false;
-    return (
-      i.cerradoEl == null ||
-      momento <= i.cerradoEl.getTime() + GRACIA_PAGO_TARDIO_MS
-    );
+    const hasta = reclamaHasta(i);
+    return hasta == null || momento <= hasta;
   };
   return !intentosDeLaCuenta.some(
     (i) => i.id !== intento.id && !mismaEstadia(i) && laReclama(i),
@@ -238,7 +248,8 @@ export function decidir(
   transferencias: TransferenciaParaDecidir[],
   intentosDeLaCuenta: IntentoParaDecidir[],
 ): Decision {
-  const abierto = { ...intento, cerradoEl: null };
+  // Para sí mismo el intento sigue buscando mientras alguien lo consulte (vence en la consulta).
+  const abierto = { ...intento, cerradoEl: null, venceEl: undefined };
   const candidatas = transferencias.filter(
     (t) => t.estado !== 'USADA' && compite(abierto, t),
   );

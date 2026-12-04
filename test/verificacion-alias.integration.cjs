@@ -45,6 +45,8 @@ let operacion = 9000;
 // Lo que «devuelve MercadoPago» en la próxima consulta, y si falla.
 let pagosMp = [];
 let mpFalla = false;
+// Desde cuándo se le preguntó a MercadoPago en la última búsqueda.
+let ultimaBusquedaDesde = null;
 const fetchOriginal = global.fetch;
 
 const bin = process.env.PG_TEST_BIN || 'C:/Program Files/PostgreSQL/18/bin';
@@ -81,6 +83,7 @@ before(async () => {
   await tickets.createPriceBracket({ vehicleType: 'AUTO', label: 'Extra', price: 1000, recurringUnitMinutes: 60, recurringPriceMode: 'FIXED' });
   global.fetch = async (url) => {
     assert.ok(String(url).startsWith('https://api.mercadopago.com/v1/payments/search?'));
+    ultimaBusquedaDesde = new Date(new URL(String(url)).searchParams.get('begin_date'));
     if (mpFalla) return new Response('{}', { status: 500 });
     return new Response(JSON.stringify({ results: pagosMp, paging: { total: pagosMp.length } }), { status: 200 });
   };
@@ -293,6 +296,45 @@ test('pagada por otro medio mientras esperaba: no genera otro cobro ni otra sali
   assert.equal(movs.length, 1);
   assert.equal(movs[0].metodo, 'CASH');
 });
+
+// 04/12/2026: un cobro de $ 7.000 abierto a las 13:37, abandonado (el auto se cobró de otra forma
+// y nadie volvió a abrirlo), mandaba a revisión todos los $ 7.000 que siguieron y escondía las
+// transferencias hechas antes de abrir el cobro: el operador veía «Buscando» y el cliente esperaba.
+for (const estadoAbandonado of ['ESPERANDO', 'REVISION']) {
+  test(`un cobro abandonado en ${estadoAbandonado} no bloquea los siguientes del mismo importe ni alarga la búsqueda`, async () => {
+    const ctx = await empresaDePrueba();
+    const r1 = await estadia(ctx, ctx.playaA);
+    pagosMp = [];
+    const i1 = await iniciar(ctx, ctx.playaA, r1.id);
+    await ctx.en(ctx.playaA, async () => {
+      const s = await tickets.getCloseSummary(r1.id);
+      await tickets.closeRegistrationByPlate(r1.id, { closeType: 'PAYMENT', metodo: 'CASH', expectedPrice: s.previewBracket.price, expectedCollected: s.totalCollectedSoFar }, ctx.operador.id);
+    });
+    const hace = (min) => new Date(Date.now() - min * 60_000);
+    await repo(Intento).update(i1.id, { estado: estadoAbandonado, createdAt: hace(180), buscarDesde: hace(185), venceEl: hace(165) });
+
+    // Transfirió con el cobro ya abierto: se confirma sola (antes: revisión por «varios cobros»).
+    const r2 = await estadia(ctx, ctx.playaA);
+    const t2 = transferencia(ctx, 1000);
+    pagosMp = [t2];
+    const i2 = await iniciar(ctx, ctx.playaA, r2.id);
+    assert.equal(i2.estado, 'CONFIRMADO');
+    assert.ok(ultimaBusquedaDesde > hace(40), 'no se lee desde que se abrió el abandonado');
+
+    // Transfirió antes de que abrieran el cobro: se ofrece para elegir (antes: nunca aparecía).
+    const r3 = await estadia(ctx, ctx.playaA);
+    const t3 = transferencia(ctx, 1000, { date_created: hace(10).toISOString() });
+    pagosMp = [t2, t3];
+    const i3 = await iniciar(ctx, ctx.playaA, r3.id);
+    assert.equal(i3.estado, 'ESPERANDO');
+    assert.deepEqual(i3.anteriores.map((o) => o.operacionId), [String(t3.id)]);
+
+    // Si alguien vuelve a abrir el abandonado, se cierra a la hora en que vencía su espera.
+    const v1 = await consultar(ctx, ctx.playaA, i1.id);
+    assert.equal(v1.estado, 'PAGADO_OTRO_MEDIO');
+    assert.ok((await repo(Intento).findOneBy({ id: i1.id })).cerradoEl <= hace(164));
+  });
+}
 
 test('pago híbrido: efectivo primero y el resto al alias; al acreditarse registra la salida', async () => {
   const ctx = await empresaDePrueba();

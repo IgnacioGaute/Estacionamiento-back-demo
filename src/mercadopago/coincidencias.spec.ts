@@ -198,6 +198,24 @@ describe('Cuándo se confirma sola y cuándo pasa a revisión', () => {
     });
   });
 
+  test('un cobro abandonado (abierto pasada su espera, nadie lo consulta) compite solo hasta la gracia después de vencer', () => {
+    const a = intento('a', { buscarDesde: en(0) });
+    // Venció hace casi 42 minutos: la transferencia (en 20 s) entró pasada su gracia de 30.
+    const abandonado = intento('b', { buscarDesde: en(-3000), venceEl: en(-2500) });
+    expect(decidir(a, [transferencia('op1')], [a, abandonado])).toEqual({ tipo: 'CONFIRMAR', operacionId: 'op1' });
+    expect(decidir(a, [transferencia('op1')], [a, { ...abandonado, estado: 'REVISION' }])).toMatchObject({ tipo: 'CONFIRMAR' });
+    // Venció hace un minuto: puede ser su pago tardío.
+    expect(decidir(a, [transferencia('op1')], [a, { ...abandonado, venceEl: en(-60) }])).toMatchObject({
+      tipo: 'REVISION',
+      motivo: 'VARIOS_COBROS',
+    });
+  });
+
+  test('para sí mismo, un cobro pasado su espera sigue buscando: vence cuando se lo consulta', () => {
+    const a = intento('a', { venceEl: en(-3000) });
+    expect(decidir(a, [transferencia('op1')], [a])).toEqual({ tipo: 'CONFIRMAR', operacionId: 'op1' });
+  });
+
   test('un cobro ya confirmado no compite', () => {
     const a = intento('a');
     const b = intento('b', { estado: 'CONFIRMADO', cerradoEl: en(5) });
@@ -353,5 +371,12 @@ describe('Transferencias anteriores: solo para elegir a mano y sin poder usarlas
     // El otro cerró hace casi 42 minutos: la transferencia de hace 10 entró pasada su gracia de 30.
     expect(esAnteriorElegible(a, antes(10), [a, viejo])).toBe(true);
     expect(GRACIA_PAGO_TARDIO_MS).toBe(ANTERIORES_MS);
+  });
+
+  test('un cobro abandonado (sigue abierto, venció hace rato) tampoco: antes la escondía para siempre', () => {
+    const a = abierto('a');
+    const abandonado = abierto('b', { createdAt: en(-3000), buscarDesde: en(-3300), venceEl: en(-2500) });
+    expect(esAnteriorElegible(a, antes(10), [a, abandonado])).toBe(true);
+    expect(esAnteriorElegible(a, antes(10), [a, { ...abandonado, venceEl: en(-900) }])).toBe(false);
   });
 });

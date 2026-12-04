@@ -380,8 +380,14 @@ export class VerificacionAliasService {
       });
 
     const intentosCuenta = await this.intentosDeCuenta(intento.mpUserId);
-    const abiertos = intentosCuenta.filter((i) =>
-      (ABIERTOS as readonly string[]).includes(i.estado),
+    // Un cobro abierto que nadie consulta pasada su espera y la gracia (abandonado) ya no reclama
+    // nada nuevo (`compite`): no alarga la lectura hasta el día en que se abrió.
+    const ahora = Date.now();
+    const abiertos = intentosCuenta.filter(
+      (i) =>
+        i.id === intento.id ||
+        ((ABIERTOS as readonly string[]).includes(i.estado) &&
+          i.venceEl.getTime() + GRACIA_PAGO_TARDIO_MS > ahora),
     );
     // Se lee desde un rato antes de abrir cada intento: lo que entró antes de su búsqueda puede
     // ofrecerse para elegir a mano (`esAnteriorElegible`).
@@ -765,13 +771,15 @@ export class VerificacionAliasService {
       await this.cerrar(intento.id, 'PAGADO_OTRO_MEDIO');
   }
 
+  // Se cierra a la hora de su vencimiento si ya pasó: un cobro abandonado que alguien vuelve a abrir
+  // (o cancela) horas después no vuelve a reclamar las transferencias de su importe por otra gracia.
   private async cerrar(
     id: string,
     estado: 'CANCELADO' | 'VENCIDO' | 'PAGADO_OTRO_MEDIO',
   ) {
     await this.intentos.update(
       { id, estado: In([...ABIERTOS]) },
-      { estado, cerradoEl: new Date() },
+      { estado, cerradoEl: () => 'LEAST(now(), "venceEl")' },
     );
   }
 
