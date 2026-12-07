@@ -8,6 +8,7 @@ import {
   PrimaryGeneratedColumn,
 } from 'typeorm';
 import type { ConteoBillete } from '../conteo-billetes';
+import type { ResumenCierre } from '../libro-turno';
 import { Playa } from 'src/tenancy/entities/playa.entity';
 import { CashSession } from './cash-session.entity';
 import { CashRegister } from './cash-register.entity';
@@ -112,6 +113,12 @@ export class Turno {
 
   @Column('text', { nullable: true })
   observaciones: string | null;
+
+  // La foto del resumen al cerrar (libro-turno.ts): cobros por medio, retiros, vehículos y lo que
+  // quedó. Un cierre contado no se vuelve a tomar; un corte de las 00:00 se completa con lo que llega
+  // sin conexión. Null en turnos abiertos y en los cerrados antes de 12/2026 (se calculan en vivo).
+  @Column('jsonb', { nullable: true })
+  resumenCierre: ResumenCierre | null;
 
   @Column('enum', { enum: TURNO_ESTADO, default: 'ABIERTO' })
   estado: TurnoEstado;

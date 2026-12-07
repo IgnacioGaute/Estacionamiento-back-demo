@@ -1,6 +1,7 @@
 import { EntityManager } from 'typeorm';
 import { Turno } from './entities/turno.entity';
 import { CashSession } from './entities/cash-session.entity';
+import { efectivoEnCaja } from './libro-turno';
 
 // Lo que conviene mirar cuando la caja no coincide. No son errores: son los casos que, en los
 // faltantes que se revisaron (MLT748, 12/11/2026), explicaban la diferencia o la escondían.
@@ -36,7 +37,10 @@ export async function conciliacionCaja(manager: EntityManager, turno: Turno) {
         COALESCE(NULLIF(trim(concat(u."firstName", ' ', u."lastName")), ''), 'Responsable no disponible') AS operador
       FROM cash_session_counts k LEFT JOIN users u ON u.id = k."usuarioId"
       WHERE k."sesionId" = $1 ORDER BY k."createdAt", k.id`, [turno.cashSessionId]) : [];
-  return { fondoInicial, ingresos, egresos, esperado: fondoInicial + ingresos - egresos, movimientos, conteos, paraRevisar: await estadiasParaRevisar(manager, turno),
+  // El esperado sale del libro del turno, el mismo número que compara el cierre; las entradas y
+  // salidas de arriba lo explican.
+  const esperado = turno.cashSessionId ? await efectivoEnCaja(manager, turno.cashSessionId) : fondoInicial + ingresos - egresos;
+  return { fondoInicial, ingresos, egresos, esperado, movimientos, conteos, paraRevisar: await estadiasParaRevisar(manager, turno),
     sinVerificar: await cobrosSinVerificar(manager, turno) };
 }
 

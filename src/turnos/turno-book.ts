@@ -1,3 +1,5 @@
+import { bloquearCaja } from './bloqueo-caja';
+import { cambiosPosteriores, cobrosDeTurno, efectivoEnCaja, fotoDe } from './libro-turno';
 import { EntityManager } from 'typeorm';
 import { operationContext, operationNow } from 'src/common/operation-context';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -48,13 +50,8 @@ export async function occupancyAt(m: EntityManager, at: Date) {
   return Number(row.total);
 }
 
-export async function physicalCash(m: EntityManager, sessionId: string, at = new Date()) {
-  const [row] = await m.query(`SELECT s."fondoInicial"
-    + COALESCE((SELECT SUM(c.amount) FROM cash_entries c JOIN turnos t ON t.id = c."turnoId" WHERE t."cashSessionId" = s.id AND c."createdAt" < $2),0)
-    + COALESCE((SELECT SUM(v.amount) FROM cash_session_movements v WHERE v."sesionId" = s.id AND v."createdAt" < $2),0) AS total
-    FROM cash_sessions s WHERE s.id = $1`, [sessionId, at]);
-  return Number(row.total);
-}
+// El saldo del cajón en un momento: el del libro del turno (efectivoEnCaja), hasta esa hora.
+export const physicalCash = (m: EntityManager, sessionId: string, at = new Date()) => efectivoEnCaja(m, sessionId, at);
 
 // El tramo que sigue al corte copia las referencias del turno cortado (operador, caja, sesión), que
 // ya se validaron al abrirlo. La revisión de referencias de la base las vuelve a mirar con el
@@ -78,13 +75,18 @@ async function referenciasDelCorte<T>(m: EntityManager, playaId: string | null, 
 // Llamar dentro de la transacción del cobro/cierre. El cron y las peticiones usan el mismo
 // bloqueo: aunque el servidor haya estado apagado, cada operación encuentra el tramo correcto.
 export async function rolloverShifts(m: EntityManager, now = new Date()) {
-  await m.query('SELECT pg_advisory_xact_lock(718904)');
+  const alcance = tenantContext.getStore()?.playaId ?? null;
+  await bloquearCaja(m, alcance);
   const today = dayjs(now).tz(SHIFT_TZ).startOf('day').toDate();
   const repo = m.getRepository(Turno);
+  // Ordenados por playa: sin playa en el alcance (plataforma) se bloquea cada playa que se corta,
+  // siempre en el mismo orden, así dos cortes simultáneos no se esperan en círculo.
   const open = await repo.createQueryBuilder('t').leftJoinAndSelect('t.usuarioApertura', 'u')
-    .where("t.estado = 'ABIERTO' AND t.cashSessionId IS NOT NULL AND t.fechaApertura < :today", { today }).getMany();
+    .where("t.estado = 'ABIERTO' AND t.cashSessionId IS NOT NULL AND t.fechaApertura < :today", { today })
+    .orderBy('t.playaId').addOrderBy('t.fechaApertura').getMany();
   const continua = new Map<string | null, boolean>();
   for (let turno of open) {
+    if (turno.playaId !== alcance) await bloquearCaja(m, turno.playaId);
     let boundary = dayjs(turno.fechaApertura).tz(SHIFT_TZ).startOf('day').add(1, 'day');
     while (boundary.toDate() <= now) {
       const end = boundary.toDate();
@@ -94,6 +96,7 @@ export async function rolloverShifts(m: EntityManager, now = new Date()) {
       if (!continua.get(turno.playaId)) { await cerrarALaMedianoche(m, turno, end, vehicles, balance); break; }
       await repo.update(turno.id, { estado: 'CERRADO', fechaCierre: end, cierreAutomatico: true,
         cierreCaja: false, vehiculosFin: vehicles, saldoAlCorte: balance, salidasRegistradas: await exitCount(m, turno.id) });
+      await guardarFoto(m, turno.id);
       const anterior = turno;
       turno = await referenciasDelCorte(m, anterior.playaId, () => repo.save(repo.create({ nombre: anterior.nombre, playaId: anterior.playaId,
         usuarioAperturaId: anterior.usuarioAperturaId, cajaId: anterior.cajaId, cashSessionId: anterior.cashSessionId,
@@ -113,19 +116,23 @@ async function continuaALaMedianoche(m: EntityManager, playaId: string | null) {
 }
 
 // Con la continuación apagada, a las 00:00 termina la jornada: el turno se cierra como cualquier corte
-// (sin contar ni retirar sueldo) y no se abre otro. El último turno abierto de la caja la cierra con el
-// saldo esperado como lo que queda para el siguiente; ese operador lo cuenta al abrir y la diferencia
-// queda en su apertura. Si otro operador sigue en la caja (abrió después de las 00:00), la caja sigue.
+// (sin contar ni retirar sueldo) y no se abre otro. Cierra la caja (una persona por caja) con el saldo
+// esperado como lo que queda para el siguiente; ese operador lo cuenta al abrir y la diferencia queda
+// en su apertura.
 async function cerrarALaMedianoche(m: EntityManager, turno: Turno, end: Date, vehicles: number, balance: number) {
-  const repo = m.getRepository(Turno);
-  const otros = await repo.createQueryBuilder('t')
-    .where("t.cashSessionId = :sesion AND t.estado = 'ABIERTO' AND t.id <> :id", { sesion: turno.cashSessionId, id: turno.id }).getCount();
-  await repo.update(turno.id, { estado: 'CERRADO', fechaCierre: end, cierreAutomatico: true, cierreCaja: otros === 0,
-    ...(otros ? {} : { efectivoTeorico: balance, efectivoParaSiguiente: balance }),
+  await m.getRepository(Turno).update(turno.id, { estado: 'CERRADO', fechaCierre: end, cierreAutomatico: true, cierreCaja: true,
+    efectivoTeorico: balance, efectivoParaSiguiente: balance,
     vehiculosFin: vehicles, saldoAlCorte: balance, salidasRegistradas: await exitCount(m, turno.id) });
-  if (otros) return;
   await m.getRepository(CashSession).update(turno.cashSessionId, { estado: 'CERRADO', fechaCierre: end, cierreAutomatico: true,
     efectivoTeorico: balance, efectivoParaSiguiente: balance, observaciones: 'Cierre automático a las 00:00: la caja quedó sin contar.' });
+  await guardarFoto(m, turno.id);
+}
+
+/** Guarda la foto del resumen de un turno recién cerrado (o de un corte que se completó). */
+export async function guardarFoto(m: EntityManager, turnoId: string) {
+  const turno = await m.getRepository(Turno).findOneByOrFail({ id: turnoId });
+  const resumen = await resumenVivo(m, turno);
+  if (resumen) await m.getRepository(Turno).update(turnoId, { resumenCierre: fotoDe(resumen) });
 }
 
 // Los cortes automáticos no son arqueos: se completan con hechos ocurridos sin conexión.
@@ -138,6 +145,8 @@ export async function refreshAutomaticCuts(m: EntityManager, occurredAt: Date) {
     const vehicles = await occupancyAt(m, cut.fechaCierre);
     const balance = await physicalCash(m, cut.cashSessionId, cut.fechaCierre);
     await repo.update(cut.id, { vehiculosFin: vehicles, saldoAlCorte: balance, salidasRegistradas: await exitCount(m, cut.id) });
+    // Un corte no es un arqueo: su foto se completa con lo que llega sin conexión.
+    await guardarFoto(m, cut.id);
     await repo.update({ continuacionDeId: cut.id }, { vehiculosInicio: vehicles });
     await repo.update({ continuacionDeId: cut.id, estado: 'ABIERTO' }, { saldoAlCorte: balance });
   }
@@ -183,27 +192,50 @@ export async function reverseDigital(m: EntityManager, amount: number, method: s
   await recordDigital(m, -amount, original?.medio ?? method, reference, userId);
 }
 
+/**
+ * El resumen de un turno: cobros por medio, lo retirado, vehículos y lo que quedó. Uno abierto se
+ * calcula en vivo; uno cerrado muestra la foto que se guardó al cerrarlo (libro-turno.ts) y, aparte,
+ * cuánto cambiaron sus cobros después (`cambiosPosteriores`).
+ */
 export async function shiftSummary(m: EntityManager, turno: Turno) {
+  const vivo = await resumenVivo(m, turno);
+  if (!vivo) return null;
+  const foto = turno.estado === 'CERRADO' ? turno.resumenCierre : null;
+  if (!foto) return { ...vivo, cambiosPosteriores: null };
+  const { tomadaEl: _tomadaEl, ...cifras } = foto;
+  return { ...vivo, ...Object.fromEntries(Object.entries(cifras).filter(([, v]) => v !== null)), cambiosPosteriores: cambiosPosteriores(foto, vivo) };
+}
+
+type Resumen = NonNullable<Awaited<ReturnType<typeof shiftSummary>>>;
+const SUMABLES = ['efectivoCobrado', 'efectivoNeto', 'ingresosVarios', 'gastosEfectivo', 'devolucionesEfectivo', 'cobrosEnEfectivo', 'mercadoPagoAlias',
+  'mercadoPagoQr', 'transferencias', 'sueldoRetirado', 'retirosRecaudacion', 'totalRetirado', 'salidas'] as const;
+
+/**
+ * El resumen de una jornada que el corte de las 00:00 partió en tramos: lo cobrado y lo retirado de
+ * todos, los vehículos al empezar el primero y al terminar el último, y lo que dejó el último (que
+ * es el que contó). Antes el historial los mostraba como turnos separados: el primero «sin contar» y
+ * toda la diferencia de la noche en el segundo.
+ */
+export function sumarResumenes(resumenes: Resumen[]): Resumen | null {
+  if (!resumenes.length) return null;
+  if (resumenes.length === 1) return resumenes[0];
+  const primero = resumenes[0];
+  const ultimo = resumenes[resumenes.length - 1];
+  const suma = Object.fromEntries(SUMABLES.map(k => [k, resumenes.reduce((s, r) => s + Number(r[k] ?? 0), 0)]));
+  const posteriores = resumenes.map(r => r.cambiosPosteriores).filter((c): c is NonNullable<Resumen['cambiosPosteriores']> => !!c);
+  const corr = resumenes.map(r => r.correcciones);
+  const despues = corr.map(c => c.posterioresAlCierre).filter((p): p is NonNullable<typeof p> => !!p);
+  return { ...ultimo, ...suma, vehiculosInicio: primero.vehiculosInicio, movimientos: resumenes.flatMap(r => r.movimientos),
+    cambiosPosteriores: posteriores.length ? { efectivo: posteriores.reduce((s, c) => s + c.efectivo, 0), digital: posteriores.reduce((s, c) => s + c.digital, 0) } : null,
+    correcciones: { aplicadas: corr.reduce((s, c) => s + c.aplicadas, 0), pendientes: corr.reduce((s, c) => s + c.pendientes, 0),
+      posterioresAlCierre: despues.length ? { cantidad: despues.reduce((s, p) => s + p.cantidad, 0), efectivo: despues.reduce((s, p) => s + p.efectivo, 0), digital: despues.reduce((s, p) => s + p.digital, 0) } : null } } as Resumen;
+}
+
+async function resumenVivo(m: EntityManager, turno: Turno) {
   // No inventar detalles de retiros o vehículos que el esquema anterior no registraba.
   if (!turno.fechaOperativa) return null;
-  // Lo devuelto en efectivo de un anticipo se descuenta de lo cobrado: es el mismo cobro que
-  // terminó siendo menor, no un retiro. Las demás devoluciones siguen aparte. Las correcciones de
-  // medio de pago (CORRECCION) también cambian lo cobrado en efectivo: un efectivo que era
-  // transferencia baja, y su transferencia aparece con los demás medios (movimientos del turno).
-  const [cash] = await m.query(`SELECT COALESCE(SUM(amount),0) AS neto,
-    COALESCE(SUM(GREATEST(amount,0)) FILTER (WHERE categoria = 'COBRO'),0)
-      + COALESCE(SUM(amount) FILTER (WHERE categoria IN ('DEVOLUCION_ANTICIPO', 'CORRECCION')),0) AS cobros,
-    COALESCE(-SUM(amount) FILTER (WHERE categoria = 'GASTO'),0) AS gastos,
-    COALESCE(SUM(amount) FILTER (WHERE categoria = 'INGRESO'),0) AS ingresos,
-    COALESCE(-SUM(amount) FILTER (WHERE categoria = 'COBRO' AND amount < 0),0) AS devoluciones
-    FROM cash_entries WHERE "turnoId" = $1`, [turno.id]);
-  const payments = await m.query(`SELECT medio, SUM(amount) AS total FROM (
-    SELECT CASE WHEN metodo = 'MERCADOPAGO' THEN 'QR'
-      WHEN referencia LIKE 'Transferencia MercadoPago %' THEN 'ALIAS' ELSE metodo::text END AS medio, monto AS amount
-      FROM movimientos WHERE "turnoId" = $1 AND tipo NOT IN ('CORTESIA', 'DESCUENTO') AND metodo <> 'CASH'
-    UNION ALL SELECT medio, amount FROM turno_payments WHERE "turnoId" = $1
-    ) p GROUP BY medio`, [turno.id]);
-  const totals = Object.fromEntries(payments.map(p => [p.medio, Number(p.total)]));
+  // Lo cobrado sale del libro del turno, el mismo que usan el historial, la recaudación y el cierre.
+  const cobros = await cobrosDeTurno(m, turno.id);
   const exits = turno.salidasRegistradas ?? await exitCount(m, turno.id);
   const movements = await m.query(`SELECT v.id, v.tipo, v.amount, v.motivo, v."createdAt", v."usuarioId",
     trim(concat(u."firstName", ' ', u."lastName")) AS operador
@@ -221,15 +253,13 @@ export async function shiftSummary(m: EntityManager, turno: Turno) {
       COALESCE(SUM((efecto->>'digital')::int) FILTER (WHERE estado = 'APLICADA' AND "posteriorAlCierre"), 0)::int AS digital
     FROM correcciones WHERE "turnoId" = $1 OR "imputadaTurnoId" = $1`, [turno.id]);
   const endWithdrawal = turno.cierreCaja ? Math.max(0, (turno.efectivoRetirado ?? 0) - turno.sueldoRetirado) : 0;
-  return { efectivoCobrado: Number(cash.cobros), efectivoNeto: Number(cash.neto),
-    ingresosVarios: Number(cash.ingresos), gastosEfectivo: Number(cash.gastos), devolucionesEfectivo: Number(cash.devoluciones),
-    mercadoPagoAlias: totals.ALIAS ?? 0, mercadoPagoQr: totals.QR ?? 0, transferencias: totals.TRANSFER ?? 0,
+  return { ...cobros,
     sueldoRetirado: turno.sueldoRetirado, retirosRecaudacion: withdrawals + endWithdrawal,
-    totalRetirado: Number(cash.gastos) + Number(cash.devoluciones) + turno.sueldoRetirado + withdrawals + endWithdrawal,
+    totalRetirado: cobros.gastosEfectivo + cobros.devolucionesEfectivo + turno.sueldoRetirado + withdrawals + endWithdrawal,
     salidas: exits,
     vehiculosInicio: turno.vehiculosInicio, vehiculosFin: turno.vehiculosFin,
     efectivoParaSiguiente: turno.efectivoParaSiguiente, movimientos: movements,
     correcciones: { aplicadas: corr.aplicadas, pendientes: corr.pendientes,
       posterioresAlCierre: corr.posteriores ? { cantidad: corr.posteriores, efectivo: corr.efectivo, digital: corr.digital } : null },
-    alcanceCaja: turno.cierreCaja ? (turno.cierreAutomatico ? 'Caja cerrada a las 00:00 sin contar' : 'Arqueo de toda la caja compartida') : null };
+    alcanceCaja: turno.cierreCaja ? (turno.cierreAutomatico ? 'Caja cerrada a las 00:00 sin contar' : 'Arqueo de la caja') : null };
 }

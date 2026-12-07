@@ -41,11 +41,13 @@ caja already counted and closed, the arqueo stays untouched and the adjustment g
 turno (`posteriorAlCierre`); `shiftSummary` reports it under `correcciones`.
 
 `src/turnos/` separates operator shifts from physical cash drawers. `shiftsEnabled` is the master switch;
-`multipleShiftsEnabled` defaults off (one operator in Caja principal). With multiple shifts on, users choose a
-physical caja and can share its CashSession without duplicating the opening fund. Session cash equals its
-opening fund plus all participant cash_entries plus signed cash_session_movements. Participants can end their
-shift without counting; the last operator counts and closes the caja. Admin can close any shift in the playa
-with a reason. The final count is the total counted including the opening fund; counting per denomination is
+`multipleShiftsEnabled` defaults off (one operator in Caja principal). With multiple shifts on, each user opens
+a physical caja of their own: one person per caja (an open caja answers `CAJA_EN_USO`). Session cash equals its
+opening fund plus its turnos' cash_entries plus signed cash_session_movements, computed only by
+`src/turnos/libro-turno.ts` (`efectivoEnCaja`; collected money by medium: `cobrosDeTurnos`). Closing a shift is
+counting its caja; the difference is computed by the server (`POST /turnos/:id/comparar`) and the close rejects a
+stale expected (`ESPERADO_CAMBIO`). A closed shift keeps a snapshot of its summary (`turnos.resumenCierre`).
+Admin can close any shift in the playa with a reason. The cash advisory lock is per playa (`bloquearCaja`). The final count is the total counted including the opening fund; counting per denomination is
 optional (`desglose`, `src/turnos/conteo-billetes.ts`): when sent, the server recomputes the totals, keeps the first
 and final breakdowns and rejects a total that does not match. What is left for the next shift is a separate field. The retained fund follows the physical caja, regardless of the next operator. Legacy shifts
 without cashSessionId retain their historical calculation and must close before new caja openings.

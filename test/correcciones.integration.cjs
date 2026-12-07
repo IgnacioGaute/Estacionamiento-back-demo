@@ -96,12 +96,12 @@ before(async () => {
     await tickets.createPriceBracket({ vehicleType: 'AUTO', label: 'Hora', uptoMinutes: 60, price: 1000 });
     await tickets.createPriceBracket({ vehicleType: 'AUTO', label: 'Extra', price: 1000, recurringUnitMinutes: 60, recurringPriceMode: 'FIXED' });
   });
-  // Ana abre la caja y Beto se suma (caja compartida).
+  // Ana abre la caja principal y Beto la suya: una persona por caja.
   const ctx = await como(ana, () => shifts.getCashContext(ana.id));
   const caja = ctx.cajas.find(c => c.principal);
   await como(ana, () => shifts.open(ana.id, { cajaId: caja.id, fondoInicial: 0, cambioAgregado: 0 }));
-  const abierta = (await como(beto, () => shifts.getCashContext(beto.id))).cajas.find(c => c.principal);
-  await como(beto, () => shifts.open(beto.id, { cajaId: abierta.id, fondoInicial: 0, sesionActivaId: abierta.session.id, conteoRelevo: abierta.efectivoDisponible }));
+  const cajaBeto = await como(admin, () => shifts.saveCaja({ nombre: 'Caja de Beto', fondoObjetivo: 0, activa: true }));
+  await como(beto, () => shifts.open(beto.id, { cajaId: cajaBeto.id, fondoInicial: 0, cambioAgregado: 0 }));
 });
 
 after(async () => {
@@ -128,7 +128,11 @@ async function cobrar(u, extra = {}, minutos = 30, plate) {
   const movs = await repo(Movimiento).find({ where: { ticketRegistration: { id: r.id } }, order: { sequence: 'ASC' } });
   return { id: r.id, plate: r.licensePlateOriginal, movs, mov: movs.find(m => m.metodo === 'CASH')?.id };
 }
-const esperado = async (u) => (await como(u, () => shifts.getCashContext(u.id))).active.efectivoDisponible;
+// El operador no recibe el esperado (arqueo ciego): se lo dice el servidor al comparar un conteo.
+const esperado = async (u) => {
+  const turno = (await como(u, () => shifts.getCashContext(u.id))).active;
+  return (await como(u, () => shifts.comparar(turno.id, u.id, { efectivoContado: 0 }, u.role))).esperado;
+};
 const cajaHoy = async () => Number((await repo(Box).findOneBy({ date: hoy() }))?.totalPrice ?? 0);
 const detalle = (u, id) => como(u, () => correcciones.detalleEstadia(id, actor(u)));
 const corregir = async (u, id, datos, servicio = correcciones) => {
@@ -445,19 +449,18 @@ test('panel: lo cobrado suma igual que el historial, con el período comparado, 
 });
 
 test('turno cerrado: el operador la manda a revisión; con la caja contada y cerrada, el arqueo queda igual y la corrección se vincula al cierre', async () => {
-  // Beto cobra, deja la caja compartida (sigue Ana): su turno cerró, la caja no.
+  // Beto cobra y cierra su turno contando su caja (una persona por caja).
   const c = await cobrar(beto);
   const turnoBeto = await turnoDe(beto);
   const enCaja = await esperado(beto);
-  await como(beto, () => shifts.close(turnoBeto.id, beto.id, { cerrarCaja: false, conteoRelevo: enCaja }));
+  const cerradoBeto = await como(beto, () => shifts.close(turnoBeto.id, beto.id, { cerrarCaja: true, efectivoEsperado: enCaja, efectivoContado: enCaja, efectivoParaSiguiente: 0, desglose: billetes(enCaja) }));
   const pedida = await corregir(beto, c.id, { tipo: 'MEDIO_PAGO', movimientoId: c.mov, metodo: 'TRANSFER', operacionId: 'op-beto' });
   assert.equal(pedida.estado, 'PENDIENTE');
   assert.match(pedida.efecto.lineas.join(' '), /ya cerró/);
-  // Administración la aplica: el efecto va al turno abierto de esa caja (Ana).
-  const antesAna = await esperado(ana);
+  // Administración la aplica: su caja ya se contó, así que el arqueo de Beto no cambia.
   const aplicada = await como(admin, () => correcciones.resolver(pedida.id, { accion: 'APLICAR', resolucion: 'Transferencia verificada', operacionId: 'op-beto' }, actor(admin)));
-  assert.equal(aplicada.posteriorAlCierre, false);
-  assert.equal(await esperado(ana), antesAna - 1000);
+  assert.equal(aplicada.posteriorAlCierre, true);
+  assert.equal((await repo(Turno).findOneBy({ id: turnoBeto.id })).diferencia, cerradoBeto.diferencia);
 
   // Ana cobra y cierra la caja contando.
   const ultimo = await cobrar(ana);

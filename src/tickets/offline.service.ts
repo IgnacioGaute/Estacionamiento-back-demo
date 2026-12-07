@@ -1,3 +1,4 @@
+import { bloquearCaja } from 'src/turnos/bloqueo-caja';
 import { offlineShift, rolloverShifts, refreshAutomaticCuts } from 'src/turnos/turno-book';
 import { Injectable, BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { DataSource, In, IsNull, MoreThanOrEqual } from 'typeorm';
@@ -33,7 +34,7 @@ export class OfflineService {
     const scope = this.scope();
     return this.ds.transaction(async manager => {
       await manager.query('SELECT pg_advisory_xact_lock(718903)');
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(manager);
       const modalidad = await leerModalidad(manager, scope.playaId);
       const gratuita = esGratuita(modalidad);
       if (!gratuita) await rolloverShifts(manager);
@@ -114,7 +115,7 @@ export class OfflineService {
     const saved = await this.ds.transaction(async manager => {
       // Same ordering as normal pricing/cash operations. The session row serializes retries.
       await manager.query('SELECT pg_advisory_xact_lock(718903)');
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(manager);
       const sessions = manager.getRepository(OfflineSession);
       const session = await sessions.findOne({ where: { id: dto.sessionId, playaId: scope.playaId, userId: scope.userId, deviceId: dto.deviceId }, lock: { mode: 'pessimistic_write' } });
       if (!session) throw new ForbiddenException('Esta contingencia pertenece a otro usuario o dispositivo.');

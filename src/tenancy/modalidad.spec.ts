@@ -76,10 +76,11 @@ describe('Modalidad gratuita: corte de endpoints', () => {
 describe('Modalidad dentro de la transacción', () => {
   const manager = (modalidad: string | undefined) => ({ query: jest.fn(async (sql: string) => (sql.startsWith('SELECT modalidad') ? (modalidad ? [{ modalidad }] : []) : [])) });
 
-  test('exigirCobro toma el bloqueo de caja exclusivo y corta si la playa es gratuita', async () => {
+  test('exigirCobro toma el bloqueo de caja de su playa, exclusivo, y corta si la playa es gratuita', async () => {
     const m = manager('GRATUITO');
-    await expect(tenantContext.run(scope('CON_COBRO'), () => exigirCobro(m as unknown as EntityManager))).rejects.toThrow(ForbiddenException);
-    expect(m.query).toHaveBeenNthCalledWith(1, 'SELECT pg_advisory_xact_lock(718904)');
+    const alcance = scope('CON_COBRO');
+    await expect(tenantContext.run(alcance, () => exigirCobro(m as unknown as EntityManager))).rejects.toThrow(ForbiddenException);
+    expect(m.query).toHaveBeenNthCalledWith(1, 'SELECT pg_advisory_xact_lock($1::int, hashtext($2::text))', [718904, alcance.playaId]);
   });
 
   test('exigirCobro deja pasar con cobro, y sin playa en el scope no consulta nada', async () => {

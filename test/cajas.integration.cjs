@@ -101,9 +101,8 @@ async function context(id = user.id) { return shifts.getCashContext(id); }
 async function principal() { return (await context()).cajas.find(c => c.principal); }
 async function openCash(id, received, caja) {
   caja ??= await principal();
-  return shifts.open(id, { cajaId: caja.id, fondoInicial: caja.session ? 0 : received, cambioAgregado: caja.session ? 0 : Math.max(0, received - caja.efectivoDisponible), sesionActivaId: caja.session?.id, sesionAnteriorId: caja.pending?.id, turnoAnteriorId: caja.legacyPending?.id,
-    // Sumarse a una caja abierta pide contarla: acá coincide con lo esperado.
-    conteoRelevo: caja.session ? caja.efectivoDisponible : undefined });
+  // Una persona por caja: abrir es recibir la caja cerrada que dejó el anterior.
+  return shifts.open(id, { cajaId: caja.id, fondoInicial: received, cambioAgregado: Math.max(0, received - caja.efectivoDisponible), sesionAnteriorId: caja.pending?.id, turnoAnteriorId: caja.legacyPending?.id });
 }
 async function closeCash(id, retained = 0) {
   const ctx = await context(id);
@@ -149,49 +148,45 @@ test('configuración: no cambia el modo mientras haya turnos abiertos', async ()
   assert.equal((await context()).multipleShiftsEnabled, true);
 });
 
-test('misma caja: dos usuarios, fondo único, operaciones propias y arqueo del último', async () => {
+test('una persona por caja: nadie se suma a una caja abierta, el servidor compara y cerrar es contar', async () => {
   const a = await openCash(user.id, 2000);
   const caja = await principal();
-  await assert.rejects(shifts.open(second.id, { cajaId: caja.id, fondoInicial: 2000, sesionActivaId: caja.session.id }), /No lo cargues/);
-  const results = await Promise.allSettled([1,2].map(() => openCash(second.id, 0, caja)));
-  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
-  const b = results.find(r => r.status === 'fulfilled').value;
-  assert.equal(b.fondoInicial, 0);
-  assert.equal(b.cashSessionId, a.cashSessionId);
-  await Promise.all([cash(user.id, 5000), cash(second.id, 7000)]);
+  const enUso = await shifts.open(second.id, { cajaId: caja.id, fondoInicial: 0, cambioAgregado: 0 }).catch(e => e);
+  assert.equal(enUso.response?.code, 'CAJA_EN_USO');
+  assert.match(enUso.message, /Test Operator/);
+  await cash(user.id, 5000);
   const current = await context();
-  assert.equal(current.cajas[0].efectivoDisponible, 14000);
+  assert.equal(current.cajas[0].efectivoDisponible, 7000);
   assert.equal(current.active.efectivoOperado, 5000);
-  // El cierre recuerda con qué fondo se abrió la caja: el que se sumó tiene fondo 0 en su turno,
-  // pero la caja que cuenta arrancó con 2000.
   assert.deepEqual([current.active.fondoCaja, current.active.abrioLaCaja], [2000, true]);
-  const delSegundo = (await context(second.id)).active;
-  assert.deepEqual([delSegundo.fondoInicial, delSegundo.fondoCaja, delSegundo.abrioLaCaja], [0, 2000, false]);
   // La conciliación no viaja en el contexto (se pide cada minuto, antes de contar): se pide aparte.
   assert.equal(current.active.conciliacion, undefined);
+  // Al operador no le llegan el esperado ni lo cobrado en efectivo: la diferencia la calcula el servidor.
+  await tenantContext.run({ userId: user.id, role: 'USER' }, async () => {
+    const ciego = await shifts.getCashContext();
+    assert.equal(ciego.efectivoDisponible, null);
+    assert.equal(ciego.active.efectivoDisponible, undefined);
+    assert.equal(ciego.active.resumen.efectivoCobrado, null);
+    assert.equal(ciego.cajas[0].efectivoDisponible, null);
+  });
+  assert.deepEqual(await shifts.comparar(a.id, user.id, { efectivoContado: 6500 }, 'USER'), { contado: 6500, esperado: 7000, diferencia: 500 });
+  const porBilletes = await shifts.comparar(a.id, user.id, { desglose: [{ denominacion: 2000, cantidad: 3 }, { denominacion: 1000, cantidad: 1 }] }, 'USER');
+  assert.deepEqual([porBilletes.contado, porBilletes.diferencia], [7000, 0]);
+  await assert.rejects(shifts.comparar(a.id, second.id, { efectivoContado: 1 }, 'USER'), /responsable/);
   const detalle = await shifts.conciliacion(a.id, user.id, 'USER');
-  assert.equal(detalle.fondoInicial, 2000);
-  assert.equal(detalle.ingresos, 12000);
-  assert.equal(detalle.esperado, current.active.efectivoDisponible);
+  assert.deepEqual([detalle.fondoInicial, detalle.ingresos, detalle.esperado], [2000, 5000, 7000]);
   await assert.rejects(shifts.conciliacion(a.id, second.id, 'USER'), /responsable/);
-  assert.deepEqual(detalle.conteos.map(k => [k.momento, k.contado, k.diferencia]), [['INGRESO', 2000, 0]]);
-  assert.equal((await context(second.id)).active.efectivoOperado, 7000);
-  await assert.rejects(shifts.close(a.id, third.id, { cerrarCaja: false }, 'USER'), /responsable/);
-  await assert.rejects(shifts.close(a.id, third.id, { cerrarCaja: false }, 'ADMIN'), /por qué/);
-  // Deja la caja y el otro sigue: cuenta el cajón. Con diferencia, motivo.
-  await assert.rejects(shifts.close(a.id, user.id, { cerrarCaja: false }), /Contá el efectivo/);
-  await assert.rejects(shifts.close(a.id, user.id, { cerrarCaja: false, conteoRelevo: 13000 }), (e) => e.response?.code === 'MOTIVO_CONTEO_RELEVO_REQUERIDO');
-  const individual = await shifts.close(a.id, user.id, { cerrarCaja: false, conteoRelevo: 13000, motivoConteoRelevo: 'Error en un vuelto' });
-  const relevos = (await shifts.conciliacion(b.id, second.id, 'USER')).conteos;
-  assert.deepEqual(relevos.map(k => [k.momento, k.contado, k.esperado, k.diferencia, k.motivo]), [['INGRESO', 2000, 2000, 0, null], ['SALIDA', 13000, 14000, 1000, 'Error en un vuelto']]);
-  // El conteo no mueve dinero: lo esperado sigue igual.
-  assert.equal((await principal()).efectivoDisponible, 14000);
-  assert.equal(individual.cierreCaja, false);
-  assert.equal(individual.efectivoContado, null);
-  assert.equal((await principal()).session.estado, 'ABIERTO');
-  await assert.rejects(shifts.close(b.id, second.id, { cerrarCaja: false }), /último operador/);
-  await closeCash(second.id, 2000);
+  await assert.rejects(shifts.close(a.id, third.id, { cerrarCaja: true }, 'USER'), /responsable/);
+  await assert.rejects(shifts.close(a.id, third.id, { cerrarCaja: true }, 'ADMIN'), /por qué/);
+  await assert.rejects(shifts.close(a.id, user.id, { cerrarCaja: false }), (e) => e.response?.code === 'ARQUEO_REQUERIDO');
+  // Entró un cobro después de comparar: se vuelve a comparar en vez de cerrar con otra diferencia.
+  await cash(user.id, 1000);
+  await assert.rejects(shifts.close(a.id, user.id, { cerrarCaja: true, efectivoEsperado: 7000, efectivoContado: 7000, efectivoParaSiguiente: 2000 }), (e) => e.response?.code === 'ESPERADO_CAMBIO');
+  await closeCash(user.id, 2000);
   assert.equal((await principal()).efectivoDisponible, 2000);
+  // Cerrada, la puede abrir otro.
+  await openCash(second.id, 2000);
+  await closeCash(second.id, 2000);
 });
 
 test('cajas separadas: los cobros y retiros quedan en su caja y no duplican ventas', async () => {
@@ -255,22 +250,31 @@ test('sueldos individuales: importes distintos, usuario sin retiro y jornadas co
   await assert.rejects(tickets.updateSchedule({ sueldosPorUsuario: [{ usuarioId: '00000000-0000-4000-8000-000000000001', importe: 1 }] }), /usuarios habilitados/);
   const ownSettings = await tenantContext.run({ userId: second.id, role: 'USER' }, () => tickets.getSchedule());
   assert.deepEqual(ownSettings.sueldosPorUsuario, [{ usuarioId: second.id, importe: 20000 }]);
+  // Una caja cada uno.
+  const cajaB = await shifts.saveCaja({ nombre: 'Caja B', fondoObjetivo: 0 });
+  const cajaC = await shifts.saveCaja({ nombre: 'Caja C', fondoObjetivo: 0 });
+  const cajas = (await context()).cajas;
   const a = await openCash(user.id, (await principal()).efectivoDisponible);
-  const b = await openCash(second.id, 0);
-  const c = await openCash(third.id, 0);
+  const b = await openCash(second.id, 30000, cajas.find(k => k.id === cajaB.id));
+  const c = await openCash(third.id, 0, cajas.find(k => k.id === cajaC.id));
   assert.deepEqual([a.sueldoPrevisto, b.sueldoPrevisto, c.sueldoPrevisto], [10000, 20000, 0]);
   await cash(user.id, 100000);
   await tickets.updateSchedule({ sueldosPorUsuario: [] });
-  const balance = (await context()).efectivoDisponible;
-  const closedA = await shifts.close(a.id, user.id, { cerrarCaja: false, efectivoEsperado: balance, sueldoEsperado: 10000, conteoRelevo: balance });
-  const closedB = await shifts.close(b.id, second.id, { cerrarCaja: false, efectivoEsperado: balance - 10000, sueldoEsperado: 20000, conteoRelevo: balance - 10000 });
-  const closedC = await closeCash(third.id, 15000);
+  const cerrar = async (t, id, sueldo, deja) => {
+    const { esperado } = await shifts.comparar(t.id, id, { efectivoContado: 0 }, 'USER');
+    return shifts.close(t.id, id, { cerrarCaja: true, efectivoEsperado: esperado, efectivoContado: esperado, efectivoParaSiguiente: deja, sueldoEsperado: sueldo });
+  };
+  const closedA = await cerrar(a, user.id, 10000, 15000);
+  const closedB = await cerrar(b, second.id, 20000, 0);
+  const closedC = await cerrar(c, third.id, 0, 0);
   assert.deepEqual([closedA.sueldoRetirado, closedB.sueldoRetirado, closedC.sueldoRetirado], [10000, 20000, 0]);
   assert.equal(closedC.alertaSueldo, null);
   assert.equal(await ds.getRepository(SessionMovement).count({ where: { turnoId: c.id, tipo: 'SUELDO' } }), 0);
   const next = await openCash(user.id, 15000);
   assert.equal(next.sueldoPrevisto, 0);
   await closeCash(user.id, 15000);
+  await shifts.saveCaja({ nombre: 'Caja B', activa: false }, cajaB.id);
+  await shifts.saveCaja({ nombre: 'Caja C', activa: false }, cajaC.id);
 });
 
 test('sueldos: migración conserva importes, limita usuarios por empresa/playa y no pisa cambios', async () => {
@@ -421,24 +425,17 @@ test('arqueo: guarda el primer conteo, marca estadías para revisar y avisa la p
   assert.match(nota.description, /Primer conteo: \$\d+; se corrigió a \$\d+ después de ver lo esperado\./);
 });
 
-test('arqueo: total escrito o por billetes (total recalculado por el servidor), primer conteo conservado y caja compartida', async () => {
+test('arqueo: total escrito o por billetes (total recalculado por el servidor) y primer conteo conservado', async () => {
   const previa = await tickets.getSchedule();
   await tickets.updateSchedule({ multipleShiftsEnabled: true, sueldoAutomatico: false });
   const { billetes } = require('./mostrador.cjs');
   const codigo = (code) => (e) => e.response?.code === code;
   try {
-    const a = await openCash(user.id, 15000);
-    const b = await openCash(second.id, 0);
-    assert.equal(b.cashSessionId, a.cashSessionId);
-    await cash(user.id, 3500);
+    const b = await openCash(second.id, 15000);
+    const a = b;
+    await cash(second.id, 3500);
     await cash(second.id, 1500);
-    // Quien deja la caja compartida no hace el arqueo final: cuenta el relevo, sin billetes.
-    const esperadoRelevo = (await context(user.id)).active.efectivoDisponible;
-    await assert.rejects(shifts.close(a.id, user.id, { cerrarCaja: false, conteoRelevo: esperadoRelevo, desglose: billetes(esperadoRelevo) }), /Hay otros operadores/);
-    const parcial = await shifts.close(a.id, user.id, { cerrarCaja: false, conteoRelevo: esperadoRelevo });
-    assert.deepEqual([parcial.efectivoContado, parcial.conteoDesglose], [null, null]);
-
-    // El último cuenta todo el cajón (fondo incluido, una sola vez); por billetes es una alternativa.
+    // Cuenta todo el cajón (fondo incluido, una sola vez); por billetes es una alternativa.
     const esperado = (await context(second.id)).active.efectivoDisponible;
     assert.equal(esperado, 15000 + 3500 + 1500);
     const cierre = { cerrarCaja: true, efectivoEsperado: esperado, efectivoParaSiguiente: 0 };
@@ -634,12 +631,13 @@ test('cobros en efectivo por turno: cada uno ve lo que recibió, aunque la estad
   assert.deepEqual(await cobrosDe(t2.id), [['TUR001', 'SALDO', saldo]]);
   await closeCash(second.id, (await context(second.id)).efectivoDisponible);
 
-  // Caja compartida: la conciliación mira toda la caja; el detalle de cada turno, solo lo suyo.
+  // Dos personas a la vez, una caja cada una: el detalle de cada turno muestra solo lo suyo.
   await tickets.updateSchedule({ multipleShiftsEnabled: true });
+  const otraCaja = await shifts.saveCaja({ nombre: 'Caja de la tarde', fondoObjetivo: 0 });
   try {
     const a = await openCash(user.id, (await principal()).efectivoDisponible);
-    const b = await openCash(second.id, 0);
-    assert.equal(a.cashSessionId, b.cashSessionId);
+    const b = await openCash(second.id, 0, (await context()).cajas.find(k => k.id === otraCaja.id));
+    assert.notEqual(a.cashSessionId, b.cashSessionId);
     const y = await entrar('TUR002');
     await tickets.closeRegistrationByPlate(y.id, await payload(y.id), user.id);
     const z = await entrar('TUR003');
@@ -647,7 +645,7 @@ test('cobros en efectivo por turno: cada uno ve lo que recibió, aunque la estad
     assert.deepEqual((await cobrosDe(a.id)).map(([patente]) => patente), ['TUR002']);
     assert.deepEqual((await cobrosDe(b.id)).map(([patente]) => patente), ['TUR003']);
     const conciliacion = await shifts.conciliacion(a.id, user.id, 'ADMIN');
-    assert.ok(conciliacion.movimientos.length >= 2, 'la conciliación sí abarca toda la caja');
+    assert.ok(conciliacion.movimientos.length >= 1, 'la conciliación abarca la caja del turno');
 
     // Un pago en efectivo de un inquilino: sin patente, con el nombre y su concepto. Se arma igual
     // que lo hace la cuenta corriente: el libro y la caja en la misma transacción.
@@ -665,9 +663,10 @@ test('cobros en efectivo por turno: cada uno ve lo que recibió, aunque la estad
     assert.equal(conInquilino.cantidad, 2);
     await ds.getRepository(CashEntry).delete({ turnoId: a.id, amount: 4000 });
     await assert.rejects(shifts.cobrosEfectivo(require('node:crypto').randomUUID()), /Turno no encontrado/);
-    await shifts.close(b.id, second.id, { cerrarCaja: false, conteoRelevo: (await context(second.id)).efectivoDisponible });
+    await closeCash(second.id, 0);
     await closeCash(user.id, 15000);
   } finally {
+    await shifts.saveCaja({ nombre: 'Caja de la tarde', activa: false }, otraCaja.id).catch(() => {});
     await tickets.updateSchedule({ multipleShiftsEnabled: false, sueldoAutomatico: previa.sueldoAutomatico, sueldosPorUsuario: previa.sueldosPorUsuario });
   }
 });
@@ -692,9 +691,10 @@ test('medianoche: corta una vez, conserva caja y jornada y no retira sueldo', as
   assert.equal(next.fondoInicial, 0);
   assert.equal(next.efectivoDisponible, 15000);
   assert.equal(await ds.getRepository(Turno).count({ where: { continuacionDeId: t.id } }), 1);
-  // El historial ubica el corte en el día que terminó, no en la planilla nueva.
+  // El corte guarda su foto, pero en el historial no es una fila: se suma a su jornada.
+  assert.ok(old.resumenCierre, 'el corte guarda la foto de su resumen');
   const history = await shifts.findAll({ desde: yesterday.format('YYYY-MM-DD'), hasta: yesterday.format('YYYY-MM-DD'), fechaPor: 'CIERRE', estado: 'CERRADO' });
-  assert.ok(history.data.some(r => r.id === t.id));
+  assert.ok(!history.data.some(r => r.id === t.id), 'el tramo cortado no es una fila propia');
   const previousSegment = await ds.transaction(m => book().offlineShift(m, t.id, user.id, yesterday.add(23, 'hour').toDate()));
   assert.equal(previousSegment.id, t.id);
   const currentSegment = await ds.transaction(m => book().offlineShift(m, t.id, user.id, new Date()));
@@ -703,6 +703,11 @@ test('medianoche: corta una vez, conserva caja y jornada y no retira sueldo', as
   const closed = await shifts.close(next.id, user.id, { efectivoContado: 55000, efectivoEsperado: 55000, efectivoParaSiguiente: 15000, sueldoEsperado: 25000 });
   assert.equal(closed.sueldoRetirado, 25000);
   await assert.rejects(ds.transaction(m => book().offlineShift(m, t.id, user.id, opened)), /jornada ya terminó/);
+  // En el historial es una jornada: empieza ayer a las 20, junta sus dos tramos y la cuenta el último.
+  const hoy = today.format('YYYY-MM-DD');
+  const fila = (await shifts.findAll({ desde: hoy, hasta: hoy, fechaPor: 'CIERRE', estado: 'CERRADO' })).data.find(r => r.id === next.id);
+  assert.deepEqual([fila.jornada?.tramos, new Date(fila.fechaApertura).toISOString()], [2, opened.toISOString()]);
+  assert.deepEqual([fila.recaudacion.diferencia, fila.recaudacion.efectivoSistema, fila.resumen.efectivoCobrado], [0, 40000, 40000]);
 });
 
 test('medianoche sin continuación: cierra turno y caja sin contar, no abre otro y el siguiente cuenta lo recibido', async () => {
@@ -759,31 +764,19 @@ test('medianoche sin continuación: cierra turno y caja sin contar, no abre otro
     assert.equal(nextSession.diferenciaApertura, 1000);
     await closeCash(second.id, 15000);
 
-    // Turnos múltiples en la misma caja: cada uno termina a las 00:00 y solo el último cierra la caja.
+    // Dos personas a la vez, una caja cada una: a las 00:00 cada turno cierra su propia caja.
     await tickets.updateSchedule({ multipleShiftsEnabled: true });
+    const otra = await shifts.saveCaja({ nombre: 'Caja de la noche', fondoObjetivo: 0 });
     const a = await openCash(user.id, 15000);
-    const b = await openCash(second.id, 0);
-    assert.equal(b.cashSessionId, a.cashSessionId);
+    const b = await openCash(second.id, 0, (await context()).cajas.find(k => k.id === otra.id));
+    assert.notEqual(b.cashSessionId, a.cashSessionId);
     await backdate(a); await backdate(b, false);
     await ds.transaction(m => book().rolloverShifts(m));
     const cerrados = await ds.getRepository(Turno).findBy([{ id: a.id }, { id: b.id }]);
-    assert.deepEqual(cerrados.map(r => r.estado), ['CERRADO', 'CERRADO']);
-    assert.equal(cerrados.filter(r => r.cierreCaja).length, 1);
-    assert.equal((await ds.getRepository(Session).findOneBy({ id: a.cashSessionId })).estado, 'CERRADO');
+    assert.deepEqual(cerrados.map(r => [r.estado, r.cierreCaja, !!r.resumenCierre]), [['CERRADO', true, true], ['CERRADO', true, true]]);
+    assert.deepEqual((await ds.getRepository(Session).findBy([{ id: a.cashSessionId }, { id: b.cashSessionId }])).map(s => s.estado), ['CERRADO', 'CERRADO']);
     assert.equal(await ds.getRepository(Turno).count({ where: [{ continuacionDeId: a.id }, { continuacionDeId: b.id }] }), 0);
-
-    // Si otro operador abrió después de las 00:00, el turno de ayer termina y la caja sigue con él.
-    const shared = (await principal());
-    const c = await openCash(user.id, shared.efectivoDisponible);
-    const d = await openCash(second.id, 0);
-    await backdate(c, false);
-    await ds.transaction(m => book().rolloverShifts(m));
-    const ayer = await ds.getRepository(Turno).findOneBy({ id: c.id });
-    assert.equal(ayer.estado, 'CERRADO');
-    assert.equal(ayer.cierreCaja, false);
-    assert.equal((await ds.getRepository(Session).findOneBy({ id: c.cashSessionId })).estado, 'ABIERTO');
-    assert.equal((await context(second.id)).active.id, d.id);
-    await closeCash(second.id, 15000);
+    await shifts.saveCaja({ nombre: 'Caja de la noche', activa: false }, otra.id);
   } finally {
     await tickets.updateSchedule({ continuarTurnoMedianoche: true, multipleShiftsEnabled: false, sueldoAutomatico: false, sueldosPorUsuario: [] });
   }
@@ -890,24 +883,6 @@ test('migración diaria: repetible y conserva cierres existentes', async () => {
   assert.deepEqual(await ds.getRepository(Turno).find({ order: { id: 'ASC' } }), before);
 });
 
-
-test('caja compartida: el primer sueldo reduce el saldo y el segundo no consume el fondo', async () => {
-  await tickets.updateSchedule({ multipleShiftsEnabled: true, sueldoAutomatico: true, sueldosPorUsuario: [{ usuarioId: user.id, importe: 25000 }, { usuarioId: second.id, importe: 25000 }] });
-  const a = await openCash(user.id, 15000);
-  const b = await openCash(second.id, 0);
-  await cash(user.id, 25000);
-  await shifts.close(a.id, user.id, { cerrarCaja: false, efectivoEsperado: 40000, sueldoEsperado: 25000, conteoRelevo: 40000 });
-  assert.equal((await context(second.id)).efectivoDisponible, 15000);
-  const conciliacion = await shifts.conciliacion(b.id, second.id, 'USER');
-  assert.equal(conciliacion.ingresos, 25000, 'conserva cobros del participante que cerró');
-  assert.equal(conciliacion.egresos, 25000, 'descuenta una sola vez el sueldo ya retirado');
-  assert.equal(conciliacion.esperado, 15000);
-  const closed = await shifts.close(b.id, second.id, { cerrarCaja: true, efectivoContado: 15000, efectivoEsperado: 15000, efectivoParaSiguiente: 15000, sueldoEsperado: 0 });
-  assert.equal(closed.sueldoRetirado, 0);
-  assert.match(closed.alertaSueldo, /no alcanza/);
-  assert.equal(closed.diferencia, 0);
-  await tickets.updateSchedule({ sueldoAutomatico: false });
-});
 
 test('corrección de varios conserva el gasto neto y no fabrica ingresos', async () => {
   const t = await openCash(user.id, 15000);

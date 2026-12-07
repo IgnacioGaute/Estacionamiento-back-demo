@@ -1,3 +1,4 @@
+import { bloquearCaja } from 'src/turnos/bloqueo-caja';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { DataSource, EntityManager, IsNull, Not } from 'typeorm';
 import dayjs from 'dayjs';
@@ -444,7 +445,7 @@ export class CorreccionesService {
     const resultado = await operationTransaction(this.ds, async (m) => {
       // El bloqueo de caja de cobros y cierres: nada se cruza con un cobro o un arqueo en curso, ni
       // dos envíos de la misma corrección.
-      await m.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(m);
       // Si pasaron las 00:00 y el corte todavía no corrió, se hace antes de elegir a qué tramo va el efecto.
       await rolloverShifts(m);
       // Un doble toque o un reintento: la misma corrección, sin aplicarla dos veces.
@@ -496,7 +497,7 @@ export class CorreccionesService {
   async resolver(id: string, dto: ResolverCorreccionDto, actor: Actor) {
     if (!esAdministracion(actor.rol)) throw new ForbiddenException('Las correcciones las revisa administración.');
     const resultado = await operationTransaction(this.ds, async (m) => {
-      await m.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(m);
       await rolloverShifts(m);
       const repo = m.getRepository(Correccion);
       const c = await repo.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });

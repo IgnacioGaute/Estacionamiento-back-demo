@@ -1,3 +1,4 @@
+import { bloquearCaja } from 'src/turnos/bloqueo-caja';
 import { operationContext, operationNow, operationTransaction } from 'src/common/operation-context';
 import { publishAutomaticNote } from 'src/notes/automatic-note';
 import { usuariosConSueldoConfigurable } from 'src/turnos/sueldos';
@@ -245,7 +246,7 @@ async removeTicketPrice(id: string) {
         && Object.entries(dto).some(([campo, valor]) => valor !== undefined && campo !== 'barcodeTicketsEnabled'))
         throw modalidadGratuita();
       if (dto.shiftsEnabled === false) {
-        await manager.query('SELECT pg_advisory_xact_lock(718904)');
+        await bloquearCaja(manager);
         const open = await manager.query(`SELECT id FROM turnos WHERE estado = 'ABIERTO' LIMIT 1`);
         if (open.length) throw new BadRequestException('Cerrá todos los turnos abiertos antes de desactivar los turnos.');
       }
@@ -271,7 +272,7 @@ async removeTicketPrice(id: string) {
       }
       if (merged.multipleShiftsEnabled && !merged.shiftsEnabled) throw new BadRequestException('Activá Turnos de caja antes de elegir que cobren varias personas a la vez.');
       if (merged.multipleShiftsEnabled !== (current?.multipleShiftsEnabled ?? false)) {
-        await manager.query('SELECT pg_advisory_xact_lock(718904)');
+        await bloquearCaja(manager);
         const open = await manager.query("SELECT id FROM turnos WHERE estado = 'ABIERTO' LIMIT 1");
         if (open.length) throw new ConflictException('Cerrá todos los turnos antes de cambiar el modo de trabajo.');
       }
@@ -645,7 +646,7 @@ async getRegistrationForDay(id: string) {
 // acreditación automática del cobro con QR llamando a este método.
 async updateTicketStatus(id: string, dto: Omit<UpdateTicketStatusDto, 'paymentMetodo'> & { paymentMetodo?: 'CASH' | 'TRANSFER' | 'MERCADOPAGO' }, userId?: string) {
     return operationTransaction(this.dataSource, async manager => {
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(manager);
       const repo = manager.getRepository(TicketRegistrationForDay);
       const ticket = await repo.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
       if (!ticket) throw new NotFoundException('Abono no encontrado');
@@ -759,7 +760,7 @@ async updateTicketStatus(id: string, dto: Omit<UpdateTicketStatusDto, 'paymentMe
 
   async removeRegistrationForDay(id: string) {
     return operationTransaction(this.dataSource, async manager => {
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(manager);
       const repo = manager.getRepository(TicketRegistrationForDay);
       const ticket = await repo.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
       if (!ticket) throw new NotFoundException('Abono no encontrado');
@@ -1833,7 +1834,7 @@ async removePriceBracket(id: string) {
    * retira. Cobrado al registrarlo (`retirar` en false) queda pagado y sigue en la playa.
    */
   async acreditarTransferenciaAbonoEn(manager: EntityManager, id: string, monto: number, _referencia: string, usuarioId: string, retirar = true) {
-    await manager.query('SELECT pg_advisory_xact_lock(718904)');
+    await bloquearCaja(manager);
     const repo = manager.getRepository(TicketRegistrationForDay);
     const registration = await repo.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
     if (!registration) throw new NotFoundException('Abono no encontrado.');

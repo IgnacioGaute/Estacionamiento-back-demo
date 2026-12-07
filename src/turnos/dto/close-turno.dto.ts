@@ -8,6 +8,12 @@ export class ConteoBilleteDto {
   @IsInt({ message: 'Las cantidades de billetes son números enteros.' }) @Min(0) @Max(100_000) cantidad: number;
 }
 
+// «Comparar con lo esperado»: el total escrito o los billetes contados (el servidor suma el desglose).
+export class CompararConteoDto {
+  @IsInt() @Min(0) @IsOptional() efectivoContado?: number;
+  @IsOptional() @IsArray() @ArrayMaxSize(DENOMINACIONES.length) @ValidateNested({ each: true }) @Type(() => ConteoBilleteDto) desglose?: ConteoBilleteDto[];
+}
+
 export class CloseTurnoDto {
   @IsOptional() @IsInt() @Min(0) sueldoEsperado?: number;
   // El operador elige no retirar su sueldo aunque el efectivo alcance: el cierre no registra el
@@ -37,8 +43,8 @@ export class CloseTurnoDto {
   @IsOptional() @IsArray() @ArrayMaxSize(DENOMINACIONES.length) @ValidateNested({ each: true }) @Type(() => ConteoBilleteDto) desglose?: ConteoBilleteDto[];
   @IsOptional() @IsArray() @ArrayMaxSize(DENOMINACIONES.length) @ValidateNested({ each: true }) @Type(() => ConteoBilleteDto) primerConteoDesglose?: ConteoBilleteDto[];
 
-  // Deja una caja compartida que sigue abierta: cuenta el cajón (conteo de relevo). Una
-  // diferencia exige motivoConteoRelevo.
+  // Del conteo de relevo de las cajas compartidas (12/2026: una persona por caja). Se aceptan y se
+  // ignoran para que los cierres guardados sin conexión por versiones anteriores se sincronicen.
   @IsInt() @Min(0) @IsOptional() conteoRelevo?: number;
   @IsString() @MaxLength(255) @IsOptional() motivoConteoRelevo?: string;
 

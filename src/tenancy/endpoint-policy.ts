@@ -88,7 +88,7 @@ export const OPERATOR_ENDPOINTS: Record<string, readonly string[]> = {
   ],
   // estadiasAbiertas: el operador repasa, al cerrar su turno, las entradas suyas que siguen abiertas.
   // conciliacion: cómo se llega al esperado, después de cargar el conteo (responsable o admin).
-  TurnosController: ['open', 'close', 'getCashContext', 'getMyOpenTurno', 'estadiasAbiertas', 'conciliacion'],
+  TurnosController: ['open', 'comparar', 'close', 'getCashContext', 'getMyOpenTurno', 'estadiasAbiertas', 'conciliacion'],
   TenantContextController: ['context'],
   // El operador ve la lista (sin los totales de la playa), lo que debe y lo que pagó cada
   // inquilino, le cobra y le entrega el recibo. El estado de cuenta con sus movimientos, saldo
@@ -172,7 +172,7 @@ export const SUSPENDED_ENDPOINTS: Record<string, readonly string[]> = {
     'ampliarBusqueda',
     'cancelarCobro',
   ],
-  TurnosController:['open', 'close', 'getCashContext', 'getMyOpenTurno', 'estadiasAbiertas', 'conciliacion'],
+  TurnosController:['open', 'comparar', 'close', 'getCashContext', 'getMyOpenTurno', 'estadiasAbiertas', 'conciliacion'],
   BoxListsController: ['findOne', 'findBoxByDate'],
   // El historial y las correcciones de lo que ya pasó: no abren estadías ni cambian la configuración.
   OperacionesController: ['historialMovimientos', 'detalleEstadia', 'detallePase', 'transferenciasParaCorreccion', 'previsualizarCorreccion', 'corregir', 'resolverCorreccion'],
@@ -212,7 +212,7 @@ export const FREE_MODE_BLOCKED: Record<string, readonly string[]> = {
     // Una playa gratuita no entrega comprobantes de entrada ni de salida.
     'issueParkingReceipt',
   ],
-  TurnosController: ['open', 'close', 'createCaja', 'updateCaja', 'addCashMovement', 'conciliacion'],
+  TurnosController: ['open', 'comparar', 'close', 'createCaja', 'updateCaja', 'addCashMovement', 'conciliacion'],
   // Sin caja no hay recaudación que analizar.
   AssistantController: ['analizarRecaudacion'],
   // Sin cobros no hay medios ni efectivo que corregir ni transferencias que buscar.

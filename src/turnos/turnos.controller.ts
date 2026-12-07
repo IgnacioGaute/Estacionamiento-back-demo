@@ -1,8 +1,8 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { CajaDto, CashSessionMovementDto } from './dto/caja.dto';
 import { TurnosService } from './turnos.service';
 import { OpenTurnoDto } from './dto/open-turno.dto';
-import { CloseTurnoDto } from './dto/close-turno.dto';
+import { CloseTurnoDto, CompararConteoDto } from './dto/close-turno.dto';
 import { AuthOrTokenAuthGuard } from 'src/utils/guards/auth-or-token.guard';
 import { AuthenticatedRequest } from 'src/types/request';
 import { UnauthorizedException } from '@nestjs/common';
@@ -37,6 +37,13 @@ export class TurnosController {
   @Get(':id/cobros-efectivo')
   cobrosEfectivo(@Param('id', ParseUUIDPipe) id: string) {
     return this.turnosService.cobrosEfectivo(id);
+  }
+
+  // «Comparar con lo esperado» del arqueo: la diferencia la calcula el servidor con el saldo actual.
+  @Post(':id/comparar')
+  @HttpCode(200)
+  comparar(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: CompararConteoDto) {
+    return this.turnosService.comparar(id, requireUserId(req), dto, req.user?.role);
   }
 
   @Patch(':id/close')

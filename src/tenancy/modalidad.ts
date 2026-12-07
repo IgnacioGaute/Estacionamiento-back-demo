@@ -1,3 +1,4 @@
+import { bloquearCaja } from 'src/turnos/bloqueo-caja';
 import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 import { tenantContext } from './tenant-context';
@@ -40,7 +41,7 @@ export const estadiaConCobro = () =>
     message: 'Esta estadía ingresó con cobro: registrá la salida desde Cobrar salida.',
   });
 
-/** Lectura sin bloqueo propio: para quien ya tomó 718903 o 718904 exclusivos (offline). */
+/** Lectura sin bloqueo propio: para quien ya tomó 718903 o el de caja exclusivos (offline). */
 export async function leerModalidad(m: EntityManager, playaId: string): Promise<Modalidad> {
   return leer(m, playaId);
 }
@@ -63,7 +64,7 @@ export async function modalidadParaIngreso(m: EntityManager): Promise<Modalidad>
 }
 
 /**
- * Corta una operación de dinero en una playa gratuita. Toma el bloqueo de caja (718904) exclusivo,
+ * Corta una operación de dinero en una playa gratuita. Toma el bloqueo de caja de la playa exclusivo,
  * como ya lo toman cobros, cierres y turnos: si la operación ya lo tiene, se concede en el acto, y
  * no hay que subir de compartido a exclusivo más adelante (dos cierres simultáneos que lo hicieran
  * se bloquearían entre sí). El cambio de modalidad también lo toma. Sin playa en el scope
@@ -72,6 +73,6 @@ export async function modalidadParaIngreso(m: EntityManager): Promise<Modalidad>
 export async function exigirCobro(m: EntityManager) {
   const playaId = tenantContext.getStore()?.playaId;
   if (!playaId) return;
-  await m.query('SELECT pg_advisory_xact_lock(718904)');
+  await bloquearCaja(m);
   if ((await leer(m, playaId)) === 'GRATUITO') throw modalidadGratuita();
 }

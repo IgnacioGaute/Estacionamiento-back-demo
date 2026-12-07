@@ -1,27 +1,27 @@
+import { bloquearCaja } from './bloqueo-caja';
+import { efectivoEnCaja, efectivoEsquemaAnterior } from './libro-turno';
 import { operationContext, operationNow, operationTransaction } from 'src/common/operation-context';
 import { publishAutomaticNote } from 'src/notes/automatic-note';
 import { usuariosConSueldoConfigurable } from './sueldos';
-import { exitCount, operatorShift, rolloverShifts, occupancyAt, salaryWithdrawal, shiftSummary, SHIFT_TZ } from './turno-book';
+import { exitCount, guardarFoto, operatorShift, rolloverShifts, occupancyAt, salaryWithdrawal, shiftSummary, sumarResumenes, SHIFT_TZ } from './turno-book';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, IsNull, Not, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, IsNull, Not, Repository } from 'typeorm';
 import { CashRegister } from './entities/cash-register.entity';
 import { CashSession } from './entities/cash-session.entity';
-import { CashSessionCount } from './entities/cash-session-count.entity';
 import { CashSessionMovement } from './entities/cash-session-movement.entity';
 import { CajaDto, CashSessionMovementDto } from './dto/caja.dto';
 import { Turno } from './entities/turno.entity';
 import { TicketScheduleSettings } from 'src/tickets/entities/ticket-schedule-settings.entity';
-import { CashEntry } from './entities/cash-entry.entity';
 import { Movimiento } from 'src/movimientos/entities/movimiento.entity';
 import { OpenTurnoDto } from './dto/open-turno.dto';
-import { CloseTurnoDto } from './dto/close-turno.dto';
+import { CloseTurnoDto, CompararConteoDto } from './dto/close-turno.dto';
 import { User, UserRole } from 'src/users/entities/user.entity';
 import { tenantContext } from 'src/tenancy/tenant-context';
 import dayjs from 'dayjs';
 import { exigirCobro } from 'src/tenancy/modalidad';
 import { cobrosSinVerificar, conciliacionCaja, estadiasParaRevisar } from './conciliacion-caja';
-import { recaudacionDeTurnos, totalRecaudacion } from './recaudacion';
+import { recaudacionDeTurnos, sumarRecaudacion, totalRecaudacion, type RecaudacionTurno } from './recaudacion';
 import { cobrosEfectivoTurno } from './cobros-efectivo';
 import { cambiosDeDesglose, conteoDelArqueo } from './conteo-billetes';
 import utc from 'dayjs/plugin/utc';
@@ -51,7 +51,7 @@ export class TurnosService {
     if (!manager) return operationTransaction(this.dataSource, m => this.findOpenTurnoOrNull(usuarioId, m));
     await rolloverShifts(manager);
     // Mismo orden de locks que cobros y cierre: libro de caja, luego turno del operador.
-    if (manager) await manager.query('SELECT pg_advisory_xact_lock(718904)');
+    if (manager) await bloquearCaja(manager);
     const repository = (manager ?? this.dataSource.manager).getRepository(Turno);
     return repository.findOne({ where: { usuarioApertura: { id: usuarioId }, estado: 'ABIERTO' }, ...(manager ? { lock: { mode: 'pessimistic_write' as const } } : {}) });
   }
@@ -62,34 +62,15 @@ export class TurnosService {
     return turno;
   }
 
+  // El efectivo esperado del cajón de un turno, del libro del turno.
   private async cashTotal(turno: Turno, manager: EntityManager) {
-    if (turno.cashSessionId) return this.sessionTotal(turno.cashSessionId, manager);
-    if (turno.cashVersion === 2) {
-      const row = await manager.getRepository(CashEntry).createQueryBuilder('c')
-        .select('COALESCE(SUM(c.amount), 0)', 'sum').where('c.turnoId = :id', { id: turno.id }).getRawOne();
-      return turno.fondoInicial + Number(row.sum);
-    }
-    const row = await manager.getRepository(Movimiento).createQueryBuilder('m')
-      .select('COALESCE(SUM(m.monto), 0)', 'sum').where('m.turnoId = :id', { id: turno.id })
-      .andWhere("m.metodo = 'CASH' AND m.tipo NOT IN ('CORTESIA', 'DESCUENTO')").getRawOne();
-    return turno.fondoInicial + Number(row.sum);
+    return turno.cashSessionId ? efectivoEnCaja(manager, turno.cashSessionId) : efectivoEsquemaAnterior(manager, turno);
   }
 
   private async ensureCajas(manager: EntityManager) {
     const repo = manager.getRepository(CashRegister);
     if (!await repo.exists({ where: { principal: true } })) await repo.save(repo.create({ nombre: 'Caja principal', principal: true, activa: true }));
     return repo.find({ order: { principal: 'DESC', createdAt: 'ASC' } });
-  }
-
-  private async sessionTotal(id: string, manager: EntityManager) {
-    const session = await manager.getRepository(CashSession).findOneBy({ id });
-    if (!session) throw new NotFoundException('Sesión de caja no encontrada.');
-    const cash = await manager.getRepository(CashEntry).createQueryBuilder('c')
-      .innerJoin(Turno, 't', 't.id = c.turnoId').where('t.cashSessionId = :id', { id })
-      .select('COALESCE(SUM(c.amount), 0)', 'sum').getRawOne();
-    const changes = await manager.getRepository(CashSessionMovement).createQueryBuilder('m')
-      .where('m.sesionId = :id', { id }).select('COALESCE(SUM(m.amount), 0)', 'sum').getRawOne();
-    return session.fondoInicial + Number(cash.sum) + Number(changes.sum);
   }
 
   private async cajaContext(caja: CashRegister, manager: EntityManager, vehiculosActivos?: number) {
@@ -111,31 +92,39 @@ export class TurnosService {
         cierreAutomatico: last?.cierreAutomatico === true,
         vehiculosDejados: entregado?.vehiculosFin ?? null, vehiculosActivos: vehiculosActivos ?? await occupancyAt(manager, operationNow()) },
       movimientos: movements.map(m => ({ id: m.id, amount: m.amount, tipo: m.tipo, motivo: m.motivo, operador: m.usuario ? [m.usuario.firstName, m.usuario.lastName].join(' ').trim() : 'Usuario no disponible' })),
-      efectivoDisponible: session ? await this.sessionTotal(session.id, manager) : last?.efectivoParaSiguiente ?? legacy?.efectivoParaSiguiente ?? 0,
+      efectivoDisponible: session ? await efectivoEnCaja(manager, session.id) : last?.efectivoParaSiguiente ?? legacy?.efectivoParaSiguiente ?? 0,
+      // Quién la tiene: una caja abierta es de su operador (una persona por caja).
       operadores: users.map(t => ({ turnoId: t.id, id: t.usuarioApertura?.id, nombre: t.nombre })),
     };
   }
 
-  private async turnoContext(turno: Turno, manager: EntityManager) {
-    const others = turno.cashSessionId ? await manager.getRepository(Turno).count({ where: { cashSessionId: turno.cashSessionId, estado: 'ABIERTO' } }) : 1;
-    const net = await manager.getRepository(CashEntry).createQueryBuilder('c').where('c.turnoId = :id', { id: turno.id }).select('COALESCE(SUM(c.amount), 0)', 'sum').getRawOne();
+  // `conEsperado`: solo administración. Al operador no le llega el efectivo esperado ni lo cobrado en
+  // efectivo de su turno abierto (arqueo ciego): la diferencia se la dice el servidor al comparar.
+  private async turnoContext(turno: Turno, manager: EntityManager, conEsperado: boolean) {
     const caja = turno.cajaId ? await manager.getRepository(CashRegister).findOneBy({ id: turno.cajaId }) : null;
-    const disponible = await this.cashTotal(turno, manager);
     // Con qué fondo se abrió la caja: el cierre se lo recuerda a quien cuenta, para que lo sume a
-    // lo cobrado. Es lo que se confirmó al abrir, no el esperado: no rompe el conteo ciego. Quien se
-    // sumó a una caja compartida tiene fondo 0 en su turno; el que cuenta al final usa el de la caja.
+    // lo cobrado. Es lo que se confirmó al abrir, no el esperado: no rompe el conteo ciego. Un tramo
+    // que sigue después de las 00:00 tiene fondo 0: cuenta con el de la caja.
     const sesion = turno.cashSessionId ? await manager.getRepository(CashSession).findOneBy({ id: turno.cashSessionId }) : null;
     const primero = turno.cashSessionId ? await manager.getRepository(Turno).findOne({ where: { cashSessionId: turno.cashSessionId }, order: { fechaApertura: 'ASC' }, select: { id: true }, withDeleted: true }) : null;
+    const base = { ...turno, fondoObjetivo: caja?.fondoObjetivo ?? 0, fondoCaja: sesion ? sesion.fondoInicial : turno.fondoInicial ?? 0, abrioLaCaja: !primero || primero.id === turno.id };
+    const resumen = await shiftSummary(manager, turno);
+    if (!conEsperado) {
+      // Lo que deja deducir el esperado: el efectivo cobrado y el neto del cajón.
+      const sinEfectivo = resumen ? { ...resumen, efectivoCobrado: null, efectivoNeto: null, cobrosEnEfectivo: null } : null;
+      return { ...base, resumen: sinEfectivo };
+    }
     // La conciliación no viaja acá: el contexto se pide cada minuto y llegaría al celular antes de
     // contar. Se pide aparte, al cargar el conteo (ver conciliacion()).
-    return { ...turno, resumen: await shiftSummary(manager, turno), fondoObjetivo: caja?.fondoObjetivo ?? 0, sueldoSugerido: salaryWithdrawal(disponible, caja?.fondoObjetivo ?? 0, turno.sueldoPrevisto), efectivoDisponible: disponible, efectivoOperado: Number(net.sum), usuariosEnCaja: others, requiereArqueo: others === 1,
-      fondoCaja: sesion ? sesion.fondoInicial : turno.fondoInicial ?? 0, abrioLaCaja: !primero || primero.id === turno.id };
+    const disponible = await this.cashTotal(turno, manager);
+    return { ...base, resumen, efectivoDisponible: disponible, efectivoOperado: resumen?.efectivoNeto ?? 0,
+      sueldoSugerido: salaryWithdrawal(disponible, caja?.fondoObjetivo ?? 0, turno.sueldoPrevisto) };
   }
 
   async getCashContext(usuarioId = tenantContext.getStore()?.userId) {
     if (!usuarioId) throw new UnauthorizedException('Esta acción requiere un usuario autenticado.');
     return operationTransaction(this.dataSource, async manager => {
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(manager);
       await rolloverShifts(manager);
       const settings = await manager.getRepository(TicketScheduleSettings).findOne({ where: {} });
       const registers = await this.ensureCajas(manager);
@@ -143,20 +132,25 @@ export class TurnosService {
       const cajas = await Promise.all(registers.filter(c => c.activa && (settings?.multipleShiftsEnabled || c.principal)).map(c => this.cajaContext(c, manager, vehiculosActivos)));
       const repo = manager.getRepository(Turno);
       const own = await repo.findOne({ where: { usuarioApertura: { id: usuarioId }, estado: 'ABIERTO' }, relations: ['usuarioApertura', 'caja'] });
-      const active = own ? await this.turnoContext(own, manager) : null;
-      const abiertos = ['ADMIN', 'SUPER_ADMIN'].includes(tenantContext.getStore()?.role ?? '')
-        ? await repo.find({ where: { estado: 'ABIERTO' }, relations: ['usuarioApertura', 'caja'], order: { fechaApertura: 'ASC' } }) : [];
-      const openTurnos = await Promise.all(abiertos.map(t => this.turnoContext(t, manager)));
-      const legacyOpen = await repo.exists({ where: { estado: 'ABIERTO', cashSessionId: IsNull() } });
+      const rol = tenantContext.getStore()?.role;
+      const admin = ['ADMIN', 'SUPER_ADMIN'].includes(rol ?? '');
+      // Arqueo ciego: el operador no recibe el esperado. Administración y los procesos internos sí.
+      const ciego = rol === 'USER';
+      const active = own ? await this.turnoContext(own, manager, !ciego) : null;
+      const abiertos = admin ? await repo.find({ where: { estado: 'ABIERTO' }, relations: ['usuarioApertura', 'caja'], order: { fechaApertura: 'ASC' } }) : [];
+      const openTurnos = await Promise.all(abiertos.map(t => this.turnoContext(t, manager, true)));
       const main = cajas.find(c => c.principal);
       const pending = main?.pending ? await repo.findOne({ where: { cashSessionId: main.pending.id, cierreCaja: true } }) : main?.legacyPending ?? null;
-      return { active, pending, efectivoDisponible: active?.efectivoDisponible ?? cajas[0]?.efectivoDisponible ?? 0, openTurnos, cajas, multipleShiftsEnabled: settings?.multipleShiftsEnabled === true, legacyOpen };
+      // El saldo de una caja abierta tampoco le llega al operador: es el esperado de quien la tiene.
+      const cajasVisibles = ciego ? cajas.map(c => (c.session ? { ...c, efectivoDisponible: null } : c)) : cajas;
+      return { active, pending, efectivoDisponible: ciego ? null : (active && 'efectivoDisponible' in active ? active.efectivoDisponible : cajas[0]?.efectivoDisponible ?? 0),
+        openTurnos, cajas: cajasVisibles, multipleShiftsEnabled: settings?.multipleShiftsEnabled === true };
     });
   }
 
   async getConfiguration() {
     return operationTransaction(this.dataSource, async manager => {
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(manager);
       const cajas = await this.ensureCajas(manager);
       return { cajas, usuarios: await usuariosConSueldoConfigurable(manager), hayTurnosAbiertos: await manager.getRepository(Turno).exists({ where: { estado: 'ABIERTO' } }) };
     });
@@ -164,7 +158,7 @@ export class TurnosService {
 
   async saveCaja(dto: CajaDto, id?: string) {
     return operationTransaction(this.dataSource, async manager => {
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(manager);
       await exigirCobro(manager);
       const repo = manager.getRepository(CashRegister);
       const cajas = await this.ensureCajas(manager);
@@ -187,11 +181,11 @@ export class TurnosService {
   async addCashMovement(sesionId: string, usuarioId: string, dto: CashSessionMovementDto, rol?: UserRole) {
     if (!['ADMIN', 'SUPER_ADMIN'].includes(rol ?? '')) throw new ForbiddenException('Sólo el administrador puede registrar retiros o aportes de efectivo.');
     return operationTransaction(this.dataSource, async manager => {
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(manager);
       await exigirCobro(manager);
       const session = await manager.getRepository(CashSession).findOneBy({ id: sesionId, estado: 'ABIERTO' });
       if (!session) throw new ConflictException('La caja ya está cerrada.');
-      const expected = await this.sessionTotal(sesionId, manager);
+      const expected = await efectivoEnCaja(manager, sesionId);
       if (dto.efectivoEsperado !== expected) throw new ConflictException('El efectivo cambió. Actualizá la caja antes de registrar el movimiento.');
       if (!dto.motivo.trim()) throw new BadRequestException('Indicá el motivo del movimiento.');
       if (dto.tipo === 'RETIRO' && dto.importe > expected) throw new BadRequestException('No podés retirar más efectivo del disponible.');
@@ -223,18 +217,24 @@ export class TurnosService {
     return cobrosEfectivoTurno(this.dataSource.manager, turno);
   }
 
-  // Conteo de relevo en una caja compartida: no mueve dinero, deja escrito cuánto había. Una
-  // diferencia exige motivo, igual que el arqueo.
-  private async conteoRelevo(manager: EntityManager, datos: { sesionId: string; turnoId: string; usuarioId: string; momento: 'INGRESO' | 'SALIDA'; contado: number; motivo?: string }) {
-    const esperado = await this.sessionTotal(datos.sesionId, manager);
-    const diferencia = esperado - datos.contado;
-    if (diferencia !== 0 && !datos.motivo?.trim()) {
-      throw new BadRequestException({ code: 'MOTIVO_CONTEO_RELEVO_REQUERIDO', message: 'Lo contado no coincide con lo esperado: escribí el motivo de la diferencia.' });
-    }
-    await manager.getRepository(CashSessionCount).save({ ...(operationContext.getStore() ? { createdAt: operationNow() } : {}),
-      sesionId: datos.sesionId, turnoId: datos.turnoId, usuarioId: datos.usuarioId, momento: datos.momento, contado: datos.contado,
-      esperado, diferencia, motivo: datos.motivo?.trim() || null });
-    return { esperado, diferencia };
+  /**
+   * Compara el conteo del arqueo con lo esperado. La resta la hace el servidor con el saldo de ese
+   * momento: antes la hacía el celular con el esperado de la última consulta (cada minuto) y, si
+   * entraba un cobro en el medio, mostraba «Coincide» y después el cierre se rechazaba. El cierre
+   * manda el esperado que devolvió esta comparación; si cambió, pide comparar de nuevo. No guarda
+   * nada: el primer conteo lo manda el cierre.
+   */
+  async comparar(id: string, usuarioId: string, dto: CompararConteoDto, rol?: UserRole) {
+    const turno = await this.turnoRepository.findOne({ where: { id }, relations: ['usuarioApertura'] });
+    if (!turno) throw new NotFoundException('Turno no encontrado.');
+    if (turno.usuarioApertura?.id !== usuarioId && !['ADMIN', 'SUPER_ADMIN'].includes(rol ?? ''))
+      throw new ForbiddenException('Solo el responsable del turno o un administrador pueden contar la caja.');
+    if (turno.estado !== 'ABIERTO') throw new BadRequestException('Este turno ya está cerrado.');
+    const conteo = { efectivoContado: dto.efectivoContado, desglose: dto.desglose };
+    conteoDelArqueo(conteo);
+    if (conteo.efectivoContado === undefined) throw new BadRequestException('Escribí el total que contaste.');
+    const esperado = await this.cashTotal(turno, this.dataSource.manager);
+    return { contado: conteo.efectivoContado, esperado, diferencia: esperado - conteo.efectivoContado };
   }
 
   async open(usuarioId: string, dto: OpenTurnoDto, rol?: UserRole): Promise<Turno> {
@@ -243,7 +243,7 @@ export class TurnosService {
     // entradas y salidas sin turno, como administración.
     if (rol === 'SUPER_ADMIN') throw new ForbiddenException({ code: 'SUPER_ADMIN_SIN_TURNO', message: 'El super admin no abre turnos de caja. Podés registrar entradas y salidas sin turno; para trabajar la caja, usá una cuenta de la empresa.' });
     return operationTransaction(this.dataSource, async manager => {
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(manager);
       // Una playa gratuita no tiene caja ni turnos de caja (y el cambio a gratuita exige cerrarlos).
       await exigirCobro(manager);
       const repo = manager.getRepository(Turno);
@@ -251,20 +251,19 @@ export class TurnosService {
       await rolloverShifts(manager);
       const settings = await manager.getRepository(TicketScheduleSettings).findOne({ where: {} });
       if (!settings?.shiftsEnabled) throw new BadRequestException('Los turnos están desactivados. El administrador puede activarlos en Configuración.');
-      if (await repo.exists({ where: { cashSessionId: IsNull(), estado: 'ABIERTO' } })) throw new ConflictException('Cerrá los turnos del esquema anterior antes de abrir una caja nueva.');
       if (!settings.multipleShiftsEnabled && await repo.exists({ where: { estado: 'ABIERTO' } })) throw new ConflictException('Ya hay un turno abierto. Para trabajar al mismo tiempo, elegí «Varias personas a la vez» en Configuración → Turnos de caja.');
       const cajas = (await this.ensureCajas(manager)).filter(c => c.activa && (settings.multipleShiftsEnabled || c.principal));
       const caja = dto.cajaId ? cajas.find(c => c.id === dto.cajaId) : cajas.length === 1 ? cajas[0] : null;
       if (!caja) throw new BadRequestException('Elegí una caja habilitada para abrir tu turno.');
       const ctx = await this.cajaContext(caja, manager);
+      // Una persona por caja: el arqueo es de la caja y, compartida, la diferencia de todos caía en
+      // quien la cerraba. En 30 días ninguna playa compartió una (12/2026). Varias personas a la vez
+      // trabajan con una caja cada una.
+      if (ctx.session) throw new ConflictException({ code: 'CAJA_EN_USO',
+        message: `Esta caja la está usando ${ctx.operadores.map(o => o.nombre).join(', ') || 'otro operador'}. Elegí otra caja o esperá a que cierre su turno.` });
       const sessions = manager.getRepository(CashSession);
-      let session = ctx.session;
-      if (session) {
-        if (!settings.multipleShiftsEnabled) throw new ConflictException('Esta caja ya tiene un turno abierto.');
-        if (dto.sesionActivaId !== session.id) throw new ConflictException('La caja cambió. Actualizá y confirmá que te unís a la caja abierta.');
-        if (dto.fondoInicial !== 0 || (dto.cambioAgregado ?? 0) !== 0) throw new BadRequestException('El fondo ya está en la caja compartida. No lo cargues otra vez.');
-      } else {
-        if (dto.sesionActivaId) throw new ConflictException('La caja ya cerró. Actualizá y contá el efectivo recibido.');
+      let session: CashSession;
+      {
         const previousTurn = ctx.pending ? await repo.findOne({ where: { cashSessionId: ctx.pending.id, cierreCaja: true }, order: { fechaCierre: 'DESC' } }) : ctx.legacyPending;
         if (ctx.pending && dto.sesionAnteriorId !== ctx.pending.id && dto.turnoAnteriorId !== previousTurn?.id) throw new ConflictException('El fondo de esta caja cambió. Actualizá la apertura.');
         if (!ctx.pending && dto.sesionAnteriorId) throw new ConflictException('El fondo de esta caja cambió. Actualizá la apertura.');
@@ -282,19 +281,12 @@ export class TurnosService {
       const turno = await repo.save(repo.create({ usuarioApertura: { id: usuarioId }, cajaId: caja.id, cashSessionId: session.id,
         ...(operationContext.getStore() ? { id: operationContext.getStore()!.resourceId, fechaApertura: operationNow() } : {}),
         fechaOperativa: dayjs(operationNow()).tz(SHIFT_TZ).format('YYYY-MM-DD'), sueldoPrevisto: settings.sueldoAutomatico ? settings.sueldosPorUsuario?.find(s => s.usuarioId === usuarioId)?.importe ?? 0 : 0, vehiculosInicio: await occupancyAt(manager, operationNow()),
-        fondoInicial: ctx.session ? 0 : dto.fondoInicial, nombre: [operator.firstName, operator.lastName].join(' ').trim() || operator.username,
-        duracionPrevistaHoras: null, cashVersion: 2, estado: 'ABIERTO', fondoRecibido: ctx.session ? 0 : dto.fondoInicial - (dto.cambioAgregado ?? 0),
-        turnoAnteriorId: ctx.session ? null : dto.turnoAnteriorId ?? ctx.legacyPending?.id ?? null }));
+        fondoInicial: dto.fondoInicial, nombre: [operator.firstName, operator.lastName].join(' ').trim() || operator.username,
+        duracionPrevistaHoras: null, cashVersion: 2, estado: 'ABIERTO', fondoRecibido: dto.fondoInicial - (dto.cambioAgregado ?? 0),
+        turnoAnteriorId: dto.turnoAnteriorId ?? ctx.legacyPending?.id ?? null }));
       if (ctx.legacyPending) await repo.update(ctx.legacyPending.id, { recibidoPorTurnoId: turno.id });
       if (dto.turnoAnteriorId && ctx.pending) await repo.update(dto.turnoAnteriorId, { recibidoPorTurnoId: turno.id });
-      if (!ctx.session) await publishAutomaticNote(manager, { sourceKey: `apertura:${session.id}`, origin: 'Apertura de caja', sourceType: 'TURNO', sourceId: turno.id, usuarioId, paraRevisar: session.diferenciaApertura !== 0, description: dto.motivoApertura, context: `${caja.nombre} · ${turno.nombre}` });
-      else if (dto.conteoRelevo !== undefined || !operationContext.getStore()) {
-        // Se suma a la caja abierta: cuenta lo que hay. Las aperturas guardadas sin conexión antes de
-        // este cambio no lo traen y se sincronizan igual.
-        if (dto.conteoRelevo === undefined) throw new BadRequestException({ code: 'CONTEO_RELEVO_REQUERIDO', message: 'Contá el efectivo de la caja antes de sumarte.' });
-        const conteo = await this.conteoRelevo(manager, { sesionId: session.id, turnoId: turno.id, usuarioId, momento: 'INGRESO', contado: dto.conteoRelevo, motivo: dto.motivoConteoRelevo });
-        if (conteo.diferencia !== 0) await publishAutomaticNote(manager, { sourceKey: `relevo:${turno.id}:INGRESO`, origin: 'Conteo de relevo', sourceType: 'TURNO', sourceId: turno.id, usuarioId, description: `${conteo.diferencia > 0 ? 'Faltan' : 'Sobran'} $${Math.abs(conteo.diferencia)} al sumarse a la caja. ${dto.motivoConteoRelevo!.trim()}`, context: `${caja.nombre} · ${turno.nombre}` });
-      }
+      await publishAutomaticNote(manager, { sourceKey: `apertura:${session.id}`, origin: 'Apertura de caja', sourceType: 'TURNO', sourceId: turno.id, usuarioId, paraRevisar: session.diferenciaApertura !== 0, description: dto.motivoApertura, context: `${caja.nombre} · ${turno.nombre}` });
       return turno;
     });
   }
@@ -336,7 +328,7 @@ export class TurnosService {
 
   async close(id: string, usuarioId: string, dto: CloseTurnoDto, rol?: UserRole): Promise<Turno> {
     return operationTransaction(this.dataSource, async manager => {
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(manager);
       const repo = manager.getRepository(Turno);
       await rolloverShifts(manager);
       const turno = await repo.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
@@ -360,14 +352,17 @@ export class TurnosService {
       if (turno.estado === 'CERRADO') throw new BadRequestException('Este turno ya está cerrado.');
       // Los billetes contados mandan: completa efectivoContado y primerConteo con sus totales.
       const conteo = conteoDelArqueo(dto);
+      // Una persona por caja: cerrar el turno es contar y cerrar su caja.
+      if (dto.efectivoContado === undefined || dto.cerrarCaja === false)
+        throw new ConflictException({ code: 'ARQUEO_REQUERIDO', message: 'Contá el efectivo para cerrar el turno y la caja.' });
       const caja = turno.cajaId ? await manager.getRepository(CashRegister).findOneBy({ id: turno.cajaId }) : null;
-      const available = dto.efectivoContado ?? await this.cashTotal(turno, manager);
-      // Con arqueo el operador elige cuánto deja (el fondo es una referencia: puede dejar más, menos
-      // o $0). Dejar menos que el fondo libera efectivo para el sueldo; dejar más no lo saca: se
-      // compara con el menor de los dos. Antes era siempre contra el fondo, y dejando menos que el
-      // fondo el sueldo «no alcanzaba» aunque sobrara efectivo. Sin arqueo (la caja compartida sigue
-      // abierta) se protege el fondo.
-      const conArqueo = dto.efectivoContado !== undefined && dto.efectivoParaSiguiente !== undefined;
+      const available = dto.efectivoContado;
+      // El operador elige cuánto deja (el fondo es una referencia: puede dejar más, menos o $0). Dejar
+      // menos que el fondo libera efectivo para el sueldo; dejar más no lo saca: se compara con el
+      // menor de los dos. Antes era siempre contra el fondo, y dejando menos que el fondo el sueldo
+      // «no alcanzaba» aunque sobrara efectivo. Un cierre sin conexión de una versión anterior que no
+      // dice cuánto deja protege el fondo.
+      const conArqueo = dto.efectivoParaSiguiente !== undefined;
       const fondo = caja?.fondoObjetivo ?? 0;
       const reserva = conArqueo ? Math.min(dto.efectivoParaSiguiente!, fondo) : fondo;
       const alcanza = salaryWithdrawal(available, reserva, turno.sueldoPrevisto);
@@ -387,33 +382,15 @@ export class TurnosService {
         : null;
       turno.vehiculosFin = await occupancyAt(manager, operationNow());
       turno.salidasRegistradas = await exitCount(manager, turno.id);
-      if (turno.cashSessionId) {
-        const count = await repo.count({ where: { cashSessionId: turno.cashSessionId, estado: 'ABIERTO' } });
-        if (count > 1) {
-          if (dto.cerrarCaja || dto.efectivoContado !== undefined || dto.efectivoParaSiguiente !== undefined) throw new ConflictException('Hay otros operadores en esta caja. Cerrá sólo tu turno; el último realiza el arqueo.');
-          if (dto.efectivoEsperado !== await this.cashTotal(turno, manager) && turno.sueldoPrevisto > 0) throw new ConflictException('Cambió el efectivo de la caja. Revisá el cierre.');
-          // Deja la caja y otros siguen: cuenta lo que hay (antes del sueldo, que sale después). No lo
-          // pide el cierre de un administrador sobre un turno ajeno (no está en el cajón) ni las
-          // salidas guardadas sin conexión antes de este cambio.
-          if (!forzado && (dto.conteoRelevo !== undefined || !operationContext.getStore())) {
-            if (dto.conteoRelevo === undefined) throw new BadRequestException({ code: 'CONTEO_RELEVO_REQUERIDO', message: 'Contá el efectivo de la caja antes de dejarla.' });
-            const conteo = await this.conteoRelevo(manager, { sesionId: turno.cashSessionId, turnoId: turno.id, usuarioId, momento: 'SALIDA', contado: dto.conteoRelevo, motivo: dto.motivoConteoRelevo });
-            if (conteo.diferencia !== 0) await publishAutomaticNote(manager, { sourceKey: `relevo:${turno.id}:SALIDA`, origin: 'Conteo de relevo', sourceType: 'TURNO', sourceId: turno.id, usuarioId, description: `${conteo.diferencia > 0 ? 'Faltan' : 'Sobran'} $${Math.abs(conteo.diferencia)} al dejar la caja. ${dto.motivoConteoRelevo!.trim()}`, context: `${caja?.nombre ?? 'Caja'} · ${turno.nombre}` });
-          }
-          if (salary) await manager.getRepository(CashSessionMovement).save({ ...(operationContext.getStore() ? { createdAt: operationNow() } : {}), sesionId: turno.cashSessionId, turnoId: turno.id, usuarioId, tipo: 'SUELDO', amount: -salary, motivo: 'Sueldo al finalizar la jornada' });
-          Object.assign(turno, { usuarioCierre: { id: usuarioId }, fechaCierre: operationNow(), estado: 'CERRADO', cierreCaja: false,
-            cierreForzado: forzado, motivoCierreForzado: forzado ? dto.motivoCierreForzado.trim() : null, observaciones: dto.observaciones ?? null });
-          await this.publishClosingNote(manager, turno, usuarioId, caja?.nombre);
-          return repo.save(turno);
-        }
-      }
-      if (dto.efectivoContado === undefined || dto.cerrarCaja === false) throw new ConflictException('Sos el último operador. Contá el efectivo para cerrar la caja.');
       // El total contado se puede escribir directo; contar por billetes es una alternativa. Si viene
       // el desglose, el total se recalcula desde ahí (conteoDelArqueo) y se guarda para el historial.
       const paraSiguiente = dto.efectivoParaSiguiente ?? 0;
       if (paraSiguiente + salary > dto.efectivoContado) throw new BadRequestException('No podés entregar más efectivo del que contaste.');
       const teorico = await this.cashTotal(turno, manager);
-      if (turno.cashVersion === 2 && dto.efectivoEsperado !== teorico) throw new ConflictException('El efectivo esperado cambió. Actualizá el arqueo antes de confirmar.');
+      // El esperado que devolvió la comparación (comparar): si entró un movimiento mientras contaba,
+      // se vuelve a comparar en vez de cerrar con una diferencia que el operador no vio.
+      if (turno.cashVersion === 2 && dto.efectivoEsperado !== teorico)
+        throw new ConflictException({ code: 'ESPERADO_CAMBIO', message: 'Entró un movimiento de caja mientras contabas. Volvé a comparar el conteo.' });
       // Cualquier diferencia pide motivo, sin tolerancia. El front ofrece motivos rápidos, incluido
       // «No sé el motivo», para que el operador no quede trabado; el código le permite al front
       // reconocer el caso.
@@ -441,7 +418,10 @@ export class TurnosService {
           efectivoParaSiguiente: paraSiguiente, efectivoRetirado: dto.efectivoContado - paraSiguiente, observaciones: dto.observaciones ?? null });
       }
       await this.publishClosingNote(manager, turno, usuarioId, caja?.nombre);
-      return repo.save(turno);
+      const cerrado = await repo.save(turno);
+      // La foto del resumen, en la misma transacción que el arqueo: desde acá ninguno de los dos cambia.
+      await guardarFoto(manager, cerrado.id);
+      return cerrado;
     });
   }
 
@@ -459,15 +439,25 @@ export class TurnosService {
   // El historial permite buscar por cierre; apertura sigue siendo el valor predeterminado.
   async findAll(filtros: FiltrosTurnos = {}, pagination = { page: 1, limit: 25 }) {
     await operationTransaction(this.dataSource, m => rolloverShifts(m));
+    const m = this.dataSource.manager;
     const query = this.consultaTurnos(filtros);
     const stats = await query.clone().select('COUNT(*)', 'total').addSelect('COUNT(*) FILTER (WHERE t.efectivoContado IS NOT NULL AND t.diferencia <> 0)', 'diferencias').addSelect('COUNT(*) FILTER (WHERE t.efectivoContado IS NULL AND t.cashSessionId IS NULL)', 'sinConteo').orderBy().getRawOne();
     // Lo recaudado de todo el período filtrado, no solo de la página: el total de arriba y el de cada
-    // día no pueden depender de cuántos cierres entran en una página.
-    const todos: { id: string; fechaCierre: Date | null }[] = await query.clone().select('t.id', 'id').addSelect('t.fechaCierre', 'fechaCierre').orderBy().getRawMany();
-    const recaudacion = await recaudacionDeTurnos(this.dataSource.manager, todos.map(t => t.id));
+    // día no pueden depender de cuántos cierres entran en una página. Cada fila es una jornada.
+    const todos: { id: string; jornadaId: string | null; fechaCierre: Date | null }[] = await query.clone().select('t.id', 'id')
+      .addSelect('t.jornadaId', 'jornadaId').addSelect('t.fechaCierre', 'fechaCierre').orderBy().getRawMany();
+    const { recaudacion, tramos } = await this.recaudacionDeJornadas(m, todos);
     if (filtros.soloDiferencias) query.andWhere('t.efectivoContado IS NOT NULL AND t.diferencia <> 0');
     const [data, total] = await query.addOrderBy('t.id', 'DESC').skip((pagination.page - 1) * pagination.limit).take(pagination.limit).getManyAndCount();
-    const enriched = await Promise.all(data.map(async t => ({ ...t, resumen: await shiftSummary(this.dataSource.manager, t), recaudacion: recaudacion.get(t.id) ?? null })));
+    const enriched = await Promise.all(data.map(async t => {
+      const ids = tramos.get(t.id) ?? [t.id];
+      const turnos = ids.length > 1 ? await m.getRepository(Turno).findBy({ id: In(ids) }) : [t];
+      const ordenados = ids.map(id => turnos.find(x => x.id === id)!).filter(Boolean);
+      const resumenes = (await Promise.all(ordenados.map(x => shiftSummary(m, x)))).filter((r): r is NonNullable<typeof r> => !!r);
+      // Una jornada que cruzó la medianoche: empieza con el primer tramo y termina con este, que contó.
+      const jornada = ordenados.length > 1 ? { tramos: ordenados.length, apertura: ordenados[0].fechaApertura } : null;
+      return { ...t, ...(jornada ? { fechaApertura: jornada.apertura } : {}), jornada, resumen: sumarResumenes(resumenes), recaudacion: recaudacion.get(t.id) ?? null };
+    }));
     // El día de cierre en Argentina, el mismo con el que el historial agrupa los cierres. Solo los
     // días de esta página: con «Todos» serían años.
     const dia = (fecha: Date | null) => fecha ? dayjs(fecha).tz(SHIFT_TZ).format('YYYY-MM-DD') : null;
@@ -484,6 +474,32 @@ export class TurnosService {
       summary: { total: Number(stats.total), diferencias: Number(stats.diferencias), sinConteo: Number(stats.sinConteo), recaudacion: totalRecaudacion(recaudacion.values()), porDia } };
   }
 
+  /**
+   * La recaudación de cada jornada (por su último tramo) y sus tramos en orden. El corte de las 00:00
+   * parte una jornada en turnos; para la administración es una sola: lo cobrado de todos sus tramos y
+   * el arqueo del último, que es el que contó.
+   */
+  private async recaudacionDeJornadas(m: EntityManager, finales: { id: string; jornadaId: string | null }[]) {
+    const raices = [...new Set(finales.map(f => f.jornadaId ?? f.id))];
+    const filas: { id: string; raiz: string; apertura: Date }[] = raices.length ? await m.query(
+      `SELECT id, COALESCE("jornadaId", id) AS raiz, "fechaApertura" AS apertura FROM turnos
+        WHERE id = ANY($1::uuid[]) OR "jornadaId" = ANY($1::uuid[]) ORDER BY "fechaApertura", id`, [raices]) : [];
+    const porRaiz = new Map<string, string[]>();
+    const inicioDe = new Map<string, Date>();
+    for (const f of filas) { porRaiz.set(f.raiz, [...(porRaiz.get(f.raiz) ?? []), f.id]); if (!inicioDe.has(f.raiz)) inicioDe.set(f.raiz, f.apertura); }
+    const tramos = new Map(finales.map(f => [f.id, porRaiz.get(f.jornadaId ?? f.id) ?? [f.id]]));
+    const inicio = new Map(finales.map(f => [f.id, inicioDe.get(f.jornadaId ?? f.id) ?? null]));
+    const deTramos = await recaudacionDeTurnos(m, filas.map(f => f.id));
+    const recaudacion = new Map<string, RecaudacionTurno>();
+    for (const f of finales) {
+      // Una jornada abierta no tiene recaudación todavía (arqueo ciego): su último tramo no la tiene.
+      if (!deTramos.has(f.id)) continue;
+      const suma = sumarRecaudacion((tramos.get(f.id) ?? [f.id]).map(id => deTramos.get(id)).filter((r): r is RecaudacionTurno => !!r));
+      if (suma) recaudacion.set(f.id, suma);
+    }
+    return { recaudacion, tramos, inicio };
+  }
+
   // Los hechos para que el asistente explique lo recaudado en un filtro del historial: totales, cada
   // operador y, en los cierres con más diferencia, las señales que suelen explicarla. Todo llega ya
   // calculado: el modelo redacta, no hace cuentas.
@@ -493,7 +509,8 @@ export class TurnosService {
     const query = this.consultaTurnos({ ...filtros, estado: 'CERRADO', fechaPor: 'CIERRE' });
     const enPeriodo = await query.clone().orderBy().getCount();
     const turnos = await query.addOrderBy('t.id', 'DESC').take(ANALISIS_CIERRES).getMany();
-    const recaudacion = await recaudacionDeTurnos(m, turnos.map(t => t.id));
+    // Por jornada, como el historial: lo cobrado de sus tramos y el arqueo del último.
+    const { recaudacion, tramos, inicio } = await this.recaudacionDeJornadas(m, turnos.map(t => ({ id: t.id, jornadaId: t.jornadaId })));
     const conDatos = turnos.filter(t => recaudacion.has(t.id));
     const nombre = (u?: User | null) => (u ? `${u.firstName ?? ''} ${u.lastName ?? ''}`.trim() : '') || 'Operador sin nombre';
     const dias = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
@@ -522,7 +539,7 @@ export class TurnosService {
       const monto = Math.abs(r.diferencia!);
       const [sinVerificar, estadias, [delImporte]] = await Promise.all([
         cobrosSinVerificar(m, t), estadiasParaRevisar(m, t),
-        m.query(`SELECT COUNT(*) AS cantidad FROM cash_entries WHERE "turnoId" = $1 AND categoria = 'COBRO' AND amount = $2`, [t.id, monto]),
+        m.query(`SELECT COUNT(*) AS cantidad FROM cash_entries WHERE "turnoId" = ANY($1::uuid[]) AND categoria = 'COBRO' AND amount = $2`, [tramos.get(t.id) ?? [t.id], monto]),
       ]);
       return [t.id, {
         // Cargadas a mano: si no están en la cuenta, se cobraron en efectivo.
@@ -548,7 +565,7 @@ export class TurnosService {
       operadores,
       cierresConDiferencia: listados.map(t => {
         const r = recaudacion.get(t.id)!;
-        return { operador: nombre(t.usuarioApertura), apertura: cuando(t.fechaApertura), cierre: cuando(t.fechaCierre), caja: t.caja?.nombre ?? null,
+        return { operador: nombre(t.usuarioApertura), apertura: cuando(inicio.get(t.id) ?? t.fechaApertura), cierre: cuando(t.fechaCierre), caja: t.caja?.nombre ?? null,
           diferencia: r.diferencia, resultado: r.diferencia! > 0 ? 'FALTARON' : 'SOBRARON', recaudado: r.recaudado, recaudadoSistema: r.recaudadoSistema,
           efectivoSistema: r.efectivoSistema, cobrosEnEfectivo: r.cobrosEfectivo, digital: r.digital,
           cajaCompartidaPor: Number(compartidas.find(c => c.sesion === t.cashSessionId)?.operadores ?? 1),
@@ -569,6 +586,9 @@ export class TurnosService {
       .leftJoinAndSelect('t.usuarioCierre', 'usuarioCierre')
       .leftJoinAndSelect('t.caja', 'caja')
       .leftJoinAndSelect('t.cashSession', 'cashSession')
+      // Una fila por jornada: el corte de las 00:00 parte una jornada en tramos y se lista solo el
+      // último (el que sigue abierto o el que contó y cerró la caja); los anteriores se suman ahí.
+      .where('NOT EXISTS (SELECT 1 FROM turnos c WHERE c."continuacionDeId" = t.id)')
       .orderBy(campoFecha, 'DESC');
 
     if (filtros.estado) query.andWhere('t.estado = :estado', { estado: filtros.estado });

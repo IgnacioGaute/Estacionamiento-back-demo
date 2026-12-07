@@ -1,3 +1,4 @@
+import { bloquearCaja } from 'src/turnos/bloqueo-caja';
 import { hash } from 'bcryptjs';
 import { ConflictException } from '@nestjs/common';
 import {
@@ -339,9 +340,9 @@ export class TenancyService {
   }
 
   /**
-   * Cambia la modalidad de una playa. Toma exclusivos los bloqueos de tarifas (718903) y caja
-   * (718904), en el mismo orden que la configuración y la contingencia: los ingresos (que leen la
-   * modalidad con 718903) y toda operación de dinero (que la vuelve a leer con 718904) terminan
+   * Cambia la modalidad de una playa. Toma exclusivos los bloqueos de tarifas (718903) y de caja de
+   * esa playa (bloquearCaja), en el mismo orden que la configuración y la contingencia: los ingresos (que leen la
+   * modalidad con 718903) y toda operación de dinero (que la vuelve a leer con el de caja) terminan
    * antes y el cambio los ve, o empiezan después y ven la modalidad nueva. Así un turno, un cobro o
    * un ingreso con cobro no se cuela después de verificar los pendientes. Las estadías ya
    * ingresadas conservan la suya.
@@ -349,7 +350,8 @@ export class TenancyService {
   async cambiarModalidad(playaId: string, destino: Modalidad) {
     return this.dataSource.transaction(async (manager) => {
       await manager.query('SELECT pg_advisory_xact_lock(718903)');
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      // La playa que cambia, no la del alcance: lo hace la plataforma, que no tiene playa propia.
+      await bloquearCaja(manager, playaId);
       const playa = await manager.getRepository(Playa).findOne({ where: { id: playaId }, lock: { mode: 'pessimistic_write' } });
       if (!playa) throw new NotFoundException('Playa no encontrada.');
       const anterior: Modalidad = esGratuita(playa.modalidad) ? 'GRATUITO' : 'CON_COBRO';

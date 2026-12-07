@@ -42,7 +42,9 @@ export class AssistantService {
     }
     if (name === 'current_cash') {
       const c = await this.turnos.getCashContext();
-      return { open: !!c.active, openedAt: c.active?.fechaApertura, register: c.active?.caja?.nombre, ownNetCash: c.active?.efectivoOperado, operatorsSharingRegister: c.active?.usuariosEnCaja, requiresCashCount: c.active?.requiereArqueo, expectedCash: c.active?.efectivoDisponible ?? null, scope: "Efectivo físico total de la caja del turno propio, incluyendo operaciones de otros usuarios que la comparten. No es recaudación individual ni total de todas las cajas." };
+      // El esperado y el neto solo vienen para administración: al operador no se le dicen antes de contar.
+      const a = c.active as (NonNullable<typeof c.active> & { efectivoOperado?: number; efectivoDisponible?: number }) | null;
+      return { open: !!a, openedAt: a?.fechaApertura, register: a?.caja?.nombre, ownNetCash: a?.efectivoOperado ?? null, expectedCash: a?.efectivoDisponible ?? null, scope: 'Efectivo físico de la caja del turno propio (una persona por caja). No es recaudación de todas las cajas. Al operador no se le informan el esperado ni lo cobrado en efectivo antes de contar.' };
     }
     if (name === 'pricing_settings' && gratuita) {
       const schedule = await this.ds.getRepository(TicketScheduleSettings).findOne({ where: { playaId: scope.playaId }, select: { barcodeTicketsEnabled: true } });

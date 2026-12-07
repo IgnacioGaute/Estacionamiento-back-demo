@@ -540,30 +540,25 @@ test('abonos: transferencia no entra al efectivo y cambiar de medio registra só
   assert.equal((await shifts.getCashContext()).efectivoDisponible, before);
 });
 
-test('caja compartida: aperturas simultáneas, cobros propios y un único arqueo', async () => {
+test('una persona por caja: dos aperturas simultáneas en una caja ocupada se rechazan, y un admin cierra contando', async () => {
   const other = await ds.getRepository(User).save({ username: 'second', firstName: 'Second', lastName: 'Operator', email: 'second@example.test', role: 'USER' });
   const ctx = await shifts.getCashContext();
   const caja = ctx.cajas[0];
   await assert.rejects(shifts.close(ctx.active.id, other.id, {}), /responsable/);
-  const results = await Promise.allSettled([1, 2].map(() => shifts.open(other.id, { fondoInicial: 0, cajaId: caja.id, sesionActivaId: caja.session.id, conteoRelevo: caja.efectivoDisponible })));
-  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
-  const joined = results.find(r => r.status === 'fulfilled').value;
-  assert.equal(joined.fondoInicial, 0);
+  const results = await Promise.allSettled([1, 2].map(() => shifts.open(other.id, { fondoInicial: 0, cajaId: caja.id })));
+  assert.ok(results.every(r => r.status === 'rejected' && r.reason.response?.code === 'CAJA_EN_USO'));
   const registration = await openPlate();
   const dto = await payload(registration.id);
-  await tickets.closeRegistrationByPlate(registration.id, dto, other.id);
+  await tickets.closeRegistrationByPlate(registration.id, dto, user.id);
   const expected = 900 + dto.expectedPrice;
-  assert.equal((await shifts.getCashContext(other.id)).efectivoDisponible, expected);
   assert.equal((await shifts.getCashContext(user.id)).efectivoDisponible, expected);
   const movement = await ds.getRepository(Movimiento).findOne({ where: { ticketRegistration: { id: registration.id } }, relations: ['turno'] });
-  assert.equal(movement.turno.id, joined.id);
-  await assert.rejects(closeCurrent(), /otros operadores/);
-  const individual = await shifts.close(ctx.active.id, user.id, { cerrarCaja: false, conteoRelevo: expected });
-  assert.equal(individual.efectivoContado, null);
-  assert.equal(individual.cierreCaja, false);
-  await assert.rejects(shifts.close(joined.id, user.id, { efectivoContado: expected, efectivoEsperado: expected }, 'ADMIN'), /por qué/);
-  const last = await shifts.close(joined.id, user.id, { efectivoContado: expected, efectivoEsperado: expected, efectivoParaSiguiente: 300, motivoCierreForzado: 'Fin de jornada' }, 'ADMIN');
-  assert.equal(last.cierreCaja, true);
+  assert.equal(movement.turno.id, ctx.active.id);
+  // Cerrar es contar la caja: no hay cierre «solo del turno».
+  await assert.rejects(shifts.close(ctx.active.id, user.id, { cerrarCaja: false }), (e) => e.response?.code === 'ARQUEO_REQUERIDO');
+  await assert.rejects(shifts.close(ctx.active.id, other.id, { efectivoContado: expected, efectivoEsperado: expected }, 'ADMIN'), /por qué/);
+  const last = await shifts.close(ctx.active.id, other.id, { efectivoContado: expected, efectivoEsperado: expected, efectivoParaSiguiente: 300, motivoCierreForzado: 'Fin de jornada' }, 'ADMIN');
+  assert.deepEqual([last.cierreCaja, last.cierreForzado], [true, true]);
   const principal = (await shifts.getCashContext()).cajas[0];
   await assert.rejects(shifts.open(user.id, { fondoInicial: 200, sesionAnteriorId: principal.pending.id }), /diferencia/);
   const next = await shifts.open(user.id, { fondoInicial: 300, sesionAnteriorId: principal.pending.id });
@@ -576,7 +571,7 @@ test('cierre detecta cobros nuevos, exige motivo por diferencias y bloquea efect
   const ctx = await shifts.getCashContext();
   const registration = await openPlate();
   await tickets.addAdvancePayment(registration.id, { advancePaidAmount: 100, metodo: 'CASH' }, user.id);
-  await assert.rejects(shifts.close(ctx.active.id, user.id, { efectivoContado: 0, efectivoEsperado: 0 }), /cambió/);
+  await assert.rejects(shifts.close(ctx.active.id, user.id, { efectivoContado: 0, efectivoEsperado: 0 }), (e) => e.response?.code === 'ESPERADO_CAMBIO');
   await assert.rejects(shifts.close(ctx.active.id, user.id, { efectivoContado: 90, efectivoEsperado: 100 }), /diferencia/);
   const closed = await shifts.close(ctx.active.id, user.id, { efectivoContado: 90, efectivoEsperado: 100, efectivoParaSiguiente: 20, observaciones: 'Faltante contado' });
   assert.equal(closed.diferencia, 10);
@@ -847,10 +842,10 @@ test('descuento parcial: reduce el saldo, cobra solo el resto y conserva autores
   const actor = await ds.getRepository(User).save({ username: 'discount-exit', firstName: 'Ana', lastName: 'Salida', email: 'discount-exit@example.test', role: 'ADMIN' });
   let ctx = await shifts.getCashContext(user.id);
   const cash = ctx.cajas.find(c => c.id === ctx.active?.cajaId) || ctx.cajas.find(c => c.principal);
-  if (!ctx.active) await shifts.open(user.id, { cajaId: cash.id, fondoInicial: cash.session ? 0 : cash.efectivoDisponible, sesionActivaId: cash.session?.id, sesionAnteriorId: cash.pending?.id, turnoAnteriorId: cash.legacyPending?.id, conteoRelevo: cash.session ? cash.efectivoDisponible : undefined });
-  ctx = await shifts.getCashContext(user.id);
-  const activeCash = ctx.cajas.find(c => c.id === ctx.active.cajaId);
-  await shifts.open(actor.id, { cajaId: activeCash.id, fondoInicial: 0, sesionActivaId: activeCash.session.id, conteoRelevo: activeCash.efectivoDisponible });
+  if (!ctx.active) await shifts.open(user.id, { cajaId: cash.id, fondoInicial: cash.efectivoDisponible, sesionAnteriorId: cash.pending?.id, turnoAnteriorId: cash.legacyPending?.id });
+  // Quien registra la salida trabaja con su propia caja (una persona por caja).
+  const cajaSalida = await shifts.saveCaja({ nombre: 'Caja de salida', fondoObjetivo: 0 });
+  await shifts.open(actor.id, { cajaId: cajaSalida.id, fondoInicial: 0, cambioAgregado: 0 });
   const before = await totalBox();
   const summary = await tickets.discountRegistration(registration.id, { monto: 300, motivo: 'Promoción acordada', expectedPrice: 1000, expectedCollected: 0 }, user.id);
   assert.equal(summary.previewBracket.price, 700);

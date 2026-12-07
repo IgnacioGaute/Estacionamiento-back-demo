@@ -1,3 +1,4 @@
+import { bloquearCaja } from 'src/turnos/bloqueo-caja';
 import { operatorName } from 'src/utils/operator-name';
 import { operationContext, operationNow, operationTransaction } from 'src/common/operation-context';
 import { TicketRegistration } from 'src/tickets/entities/ticket-registration.entity';
@@ -155,7 +156,7 @@ async createBox(dto: CreateBoxListDto, manager?: EntityManager) {
   async applyTicketPayment(date: string, amount: number, manager: EntityManager, turnoIdOverride?: string | null, usuarioId?: string, categoria = 'COBRO', occurredAt?: Date) {
     if (operationContext.getStore()) { occurredAt ??= operationNow(); turnoIdOverride ??= operationContext.getStore()!.shiftId; }
     // También protege el caso de la primera caja: bloquear una fila inexistente no alcanza.
-    await manager.query('SELECT pg_advisory_xact_lock(718904)');
+    await bloquearCaja(manager);
     // Todo cobro, devolución, anticipo o movimiento de «Varios» pasa por acá: una playa gratuita no
     // tiene caja. Se lee con el bloqueo tomado, así que un cambio de modalidad no se cruza.
     await exigirCobro(manager);
@@ -275,7 +276,7 @@ async createBox(dto: CreateBoxListDto, manager?: EntityManager) {
   }
   async updateBox(id: string, dto: UpdateBoxListDto, manager?: EntityManager) {
     const operation = async (tx: EntityManager) => {
-      await tx.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(tx);
       await exigirCobro(tx);
       const repo = tx.getRepository(BoxList);
       const box = await repo.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
@@ -480,7 +481,7 @@ async createBox(dto: CreateBoxListDto, manager?: EntityManager) {
 
   async removeBox(id: string) {
     return this.dataSource.transaction(async manager => {
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(manager);
       const repo = manager.getRepository(BoxList);
       const box = await repo.findOneBy({ id });
       if (!box) throw new NotFoundException('Caja no encontrada.');
@@ -532,7 +533,7 @@ async createBox(dto: CreateBoxListDto, manager?: EntityManager) {
 
   async updateOtherPayment(id: string, dto: UpdateOtherPaymentDto) {
     return this.dataSource.transaction(async manager => {
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(manager);
       const repo = manager.getRepository(OtherPayment);
       const old = await repo.findOne({ where: { id }, relations: ['boxList'] });
       if (!old) throw new NotFoundException('Movimiento no encontrado.');
@@ -567,7 +568,7 @@ async createBox(dto: CreateBoxListDto, manager?: EntityManager) {
 
   async removeOtherPayment(id: string) {
     return this.dataSource.transaction(async manager => {
-      await manager.query('SELECT pg_advisory_xact_lock(718904)');
+      await bloquearCaja(manager);
       await exigirCobro(manager);
       const repo = manager.getRepository(OtherPayment);
       const payment = await repo.findOne({ where: { id } });

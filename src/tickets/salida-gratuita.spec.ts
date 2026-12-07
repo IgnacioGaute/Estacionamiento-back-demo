@@ -14,9 +14,12 @@ function setup(registration: Partial<TicketRegistration>, ticket: { codeBar: str
   };
   const turno = { findOne: jest.fn().mockResolvedValue(null), createQueryBuilder: jest.fn() };
   const usuario = { findOne: jest.fn().mockResolvedValue({ firstName: 'Ana', lastName: 'Pérez', username: 'ana' }) };
+  // La consulta de turnos abiertos del corte de las 00:00, encadenable y sin turnos.
+  const consulta: Record<string, unknown> = { getMany: async () => [] };
+  for (const paso of ['leftJoinAndSelect', 'where', 'orderBy', 'addOrderBy']) consulta[paso] = () => consulta;
   const manager = {
     query: jest.fn().mockResolvedValue([]),
-    getRepository: jest.fn((entity: { name: string }) => (entity.name === 'TicketRegistration' ? repository : entity.name === 'Turno' ? { ...turno, createQueryBuilder: () => ({ leftJoinAndSelect: () => ({ where: () => ({ getMany: async () => [] }) }) }) } : usuario)),
+    getRepository: jest.fn((entity: { name: string }) => (entity.name === 'TicketRegistration' ? repository : entity.name === 'Turno' ? { ...turno, createQueryBuilder: () => consulta } : usuario)),
   };
   const movimientos = { create: jest.fn(), sumByRegistration: jest.fn() };
   const boxes = { applyTicketPayment: jest.fn() };
