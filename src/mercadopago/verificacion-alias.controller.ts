@@ -16,6 +16,7 @@ import { cobroSinTurno, exigirTurnoParaSalida } from 'src/turnos/turno-requerido
 import { VerificacionAliasService } from './verificacion-alias.service';
 import {
   AsignarTransferenciaDto,
+  CancelarCobroAliasDto,
   IniciarCobroAliasDto,
 } from './dto/verificacion-alias.dto';
 
@@ -78,9 +79,13 @@ export class VerificacionAliasController {
   }
 
   @Post('cobros/:id/cancelar')
-  cancelarCobro(@Req() req: any, @Param('id', ParseUUIDPipe) id: string) {
+  cancelarCobro(
+    @Req() req: any,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: CancelarCobroAliasDto,
+  ) {
     usuario(req);
-    return this.alias.cancelar(id);
+    return this.alias.cancelar(id, dto?.soloSiEspera === true);
   }
 }
 

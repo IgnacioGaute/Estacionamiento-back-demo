@@ -188,6 +188,14 @@ lo que entre hasta 30 minutos después. Tampoco alarga la lectura a MercadoPago.
 transferencias hechas antes de abrir el cobro («Buscando» sin fin). Al cerrarse (vencido, cancelado o pagado por
 otro medio), `cerradoEl` es como mucho `venceEl`, así un abandonado que se reabre horas después no vuelve a reclamar.
 
+Cerrar la pantalla con la X (salida por hora, salida de un abono, anticipo) no deja el cobro buscando: el front
+llama a `POST /mercadopago/alias/cobros/:id/cancelar` con `{ soloSiEspera: true }`. El backend consulta una última
+vez (la transferencia pudo entrar entre dos consultas: si es única, se confirma y la pantalla lo avisa) y cancela
+solo si sigue `ESPERANDO`. En `REVISION` ya entró plata que puede ser de ese cliente: queda abierto y se retoma al
+volver a abrir el auto. Sin cuerpo, el mismo endpoint es «Cancelar y cobrar de otra forma» y cancela también lo
+que está en revisión. Recargar la página, bloquear el teléfono o perder la conexión no pasan por la X: el cobro se
+sigue retomando desde el backend. «Se fue antes» y la cuenta de un inquilino no dejan cerrar mientras esperan.
+
 Nunca se confirma solo: un intento en revisión, una transferencia que ya estuvo en revisión, ni un intento
 cancelado, vencido o ya pagado por otro medio.
 
@@ -236,7 +244,8 @@ se listan en «Cobros digitales sin verificar» del cierre (ver docs/caja-turnos
 simulado): una transferencia y un cobro → una sola confirmación con cobro y salida; dos transferencias → revisión y
 la otra nunca se asocia sola; una transferencia y dos autos en distintas playas → revisión y dos cajas simultáneas,
 solo una la usa; tarjeta, suscripción, egreso y QR del sistema excluidos; error de MercadoPago → sigue esperando;
-cancelación y pago tardío → revisión; pagada por otro medio; transferencia que llega después de pasar de
+cancelación y pago tardío → revisión; cerrar con la X → cancela si espera, confirma si la plata entró entre
+consultas, en revisión queda abierto; pagada por otro medio; transferencia que llega después de pasar de
 escalón → se cobra lo pedido y la salida queda a la hora del pedido (antes quedaba con saldo y sin salida, y esas
 estadías se acumulaban abiertas); reabrir recupera el mismo intento; sin adicional no se ofrece ni confirma; otra playa no toca el intento.
 

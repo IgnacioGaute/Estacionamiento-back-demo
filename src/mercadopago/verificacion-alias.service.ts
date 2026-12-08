@@ -565,12 +565,27 @@ export class VerificacionAliasService {
     return this.consultar(id);
   }
 
-  /** La estadía sigue pendiente de cobro. Si después llega la plata, queda sin asociar. */
-  async cancelar(id: string) {
+  /**
+   * La estadía sigue pendiente de cobro. Si después llega la plata, queda sin asociar.
+   *
+   * `soloSiEspera` es cerrar la pantalla con la X: antes de soltarlo se mira una última vez (la
+   * transferencia pudo entrar entre dos consultas) y se cancela solo si sigue esperando. En
+   * revisión ya entró plata que puede ser de este cliente: queda abierto y se retoma al volver.
+   */
+  async cancelar(id: string, soloSiEspera = false) {
     const { playaId } = this.scope();
+    if (soloSiEspera) {
+      try {
+        await this.consultar(id);
+      } catch (error) {
+        // Sin esa última mirada se suelta igual: es lo mismo que cancelar a mano.
+        this.logger.warn(`Última consulta antes de soltar el cobro ${id}: ${(error as Error)?.message ?? error}`);
+      }
+    }
     const intento = await this.intentoPropio(id, playaId);
-    if ((ABIERTOS as readonly string[]).includes(intento.estado))
-      await this.cerrar(intento.id, 'CANCELADO');
+    const cancelables: readonly string[] = soloSiEspera ? ['ESPERANDO'] : ABIERTOS;
+    if (cancelables.includes(intento.estado))
+      await this.cerrar(intento.id, 'CANCELADO', cancelables);
     return this.vista(await this.intentoPropio(id, playaId));
   }
 
@@ -776,9 +791,11 @@ export class VerificacionAliasService {
   private async cerrar(
     id: string,
     estado: 'CANCELADO' | 'VENCIDO' | 'PAGADO_OTRO_MEDIO',
+    // Desde qué estados: si otra consulta lo pasó a revisión en el medio, soltarlo no lo cancela.
+    desde: readonly string[] = ABIERTOS,
   ) {
     await this.intentos.update(
-      { id, estado: In([...ABIERTOS]) },
+      { id, estado: In([...desde]) },
       { estado, cerradoEl: () => 'LEAST(now(), "venceEl")' },
     );
   }

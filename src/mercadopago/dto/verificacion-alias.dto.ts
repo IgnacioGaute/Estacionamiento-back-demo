@@ -71,6 +71,14 @@ export class AsignarTransferenciaDto {
   operacionId: string;
 }
 
+// Cerrar la pantalla con la X: se cancela solo si sigue esperando (en revisión queda abierto).
+// Sin cuerpo es «Cancelar y cobrar de otra forma», que cancela también lo que está en revisión.
+export class CancelarCobroAliasDto {
+  @IsOptional()
+  @IsBoolean()
+  soloSiEspera?: boolean;
+}
+
 // Configuración de la empresa: activar la verificación y el alias que les da a sus clientes. Un
 // alias de MercadoPago tiene entre 6 y 20 caracteres: letras, números, puntos y guiones.
 export class ConfigurarVerificacionAliasDto {

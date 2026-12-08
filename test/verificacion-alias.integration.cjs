@@ -280,6 +280,40 @@ test('cancelado y pago tardío: no registra esa salida, y el cobro siguiente del
   assert.equal((await ctx.en(ctx.playaA, () => alias.consultar(i1.id))).estado, 'CANCELADO', 'el cancelado no se reabre');
 });
 
+// Cerrar la pantalla con la X (soloSiEspera): antes de soltarlo mira una última vez.
+const soltar = (ctx, playa, id) => { olvidarLecturas(); return ctx.en(playa, () => alias.cancelar(id, true)); };
+
+test('cerrar con la X: si sigue esperando se cancela; si la plata entró entre consultas se cobra; en revisión queda abierto', async () => {
+  const ctx = await empresaDePrueba();
+  pagosMp = [];
+  const r1 = await estadia(ctx, ctx.playaA);
+  const i1 = await iniciar(ctx, ctx.playaA, r1.id);
+  assert.equal((await soltar(ctx, ctx.playaA, i1.id)).estado, 'CANCELADO');
+  assert.equal((await ctx.en(ctx.playaA, () => alias.deEstadia(r1.id))).estado, 'CANCELADO', 'al volver a abrir el auto no se retoma');
+
+  // La transferencia entró después de la última consulta de la pantalla: se cobra, no se pierde.
+  const r2 = await estadia(ctx, ctx.playaA, 90);
+  pagosMp = [];
+  const i2 = await iniciar(ctx, ctx.playaA, r2.id);
+  pagosMp = [transferencia(ctx, i2.importe)];
+  const v2 = await soltar(ctx, ctx.playaA, i2.id);
+  assert.equal(v2.estado, 'CONFIRMADO');
+  assert.equal(v2.salidaRegistrada, true);
+  assert.equal((await movimientosDe(r2.id)).length, 1);
+
+  // En revisión ya entró plata que puede ser de este cliente: no se cancela sola.
+  const r3 = await estadia(ctx, ctx.playaA, 150);
+  pagosMp = [];
+  const i3 = await iniciar(ctx, ctx.playaA, r3.id);
+  pagosMp = [transferencia(ctx, i3.importe), transferencia(ctx, i3.importe)];
+  assert.equal((await soltar(ctx, ctx.playaA, i3.id)).estado, 'REVISION');
+  assert.equal((await ctx.en(ctx.playaA, () => alias.deEstadia(r3.id))).estado, 'REVISION', 'se retoma al volver');
+  assert.equal((await movimientosDe(r3.id)).length, 0);
+  // «Cancelar y cobrar de otra forma» sí la cancela.
+  assert.equal((await ctx.en(ctx.playaA, () => alias.cancelar(i3.id))).estado, 'CANCELADO');
+  pagosMp = [];
+});
+
 test('pagada por otro medio mientras esperaba: no genera otro cobro ni otra salida', async () => {
   const ctx = await empresaDePrueba();
   const r = await estadia(ctx, ctx.playaA);
