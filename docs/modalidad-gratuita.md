@@ -1,4 +1,4 @@
-# Modalidad de operación: Con cobro / Gratuito
+# Modalidad de operación: Con cobro / Gratuito / Solo cocheras mensuales
 
 Cada playa opera **Con cobro** (el funcionamiento de siempre) o **Gratuito**: registro y control de
 vehículos sin tarifas ni operaciones de dinero. La define solo el super admin, por playa, y no
@@ -107,6 +107,34 @@ con exportación a Excel. El `resumen` trae entradas, salidas, presentes y `perm
 (mediana en minutos de las salidas del rango, `null` si no hubo). Sirve en ambas modalidades.
 La pantalla comparte sus piezas visuales con Frecuentes (`src/components/planilla/planilla-ui.tsx`
 del frontend) para que las dos planillas se vean igual.
+
+## Solo cocheras mensuales (SOLO_INQUILINOS)
+
+Una tercera modalidad para playas que trabajan únicamente con inquilinos. Se elige en el mismo diálogo
+de la plataforma, que ahora ofrece las otras dos modalidades y consulta los pendientes del destino
+elegido (`GET /tenancy/playas/:id/modalidad?destino=SOLO_INQUILINOS`; sin `destino`, el de siempre).
+Migración `1790000061000-solo-inquilinos`: amplía el CHECK de `playas.modalidad`. Las estadías siguen
+siendo `CON_COBRO` o `GRATUITO`: en esta modalidad no entra ninguna.
+
+- **Se mantiene**: Inquilinos (cuentas, cargos, pagos, recibos y deudas), caja, turnos, gastos e
+  ingresos, cobros QR y por alias, comprobantes (los recibos de inquilinos usan la misma configuración
+  de entrega), usuarios, MercadoPago y Mi plan. `exigirCobro` la deja pasar.
+- **Se corta** (`SIN_TICKETS_BLOCKED`, `403 MODALIDAD_SOLO_INQUILINOS`): entradas por patente y tarjeta,
+  salidas, cierres, descuentos, anticipos, correcciones de estadías, tarifas y simuladores, tipos de
+  vehículo, Día/Sem/Mes, escáner, reconocimiento de patentes y la preparación del modo sin conexión.
+  `modalidadParaIngreso` lo vuelve a comprobar dentro de la transacción del ingreso. Las lecturas
+  siguen abiertas: la historia de cuando la playa recibía vehículos se conserva.
+- **Bloqueos para pasar**: Inquilinos desactivado (`INQUILINOS_DESACTIVADOS`), cualquier estadía
+  adentro (`ESTADIAS_ADENTRO`), Día/Sem/Mes sin retirar y cobros de estadías por QR o alias esperando.
+  Aviso: equipos con contingencia preparada (sincronizar después responde `MODALIDAD_CAMBIADA`).
+- Mientras la playa sea solo de cocheras mensuales no se puede apagar Inquilinos
+  (`INQUILINOS_REQUERIDOS`) ni asignarle un plan sin cocheras (`PLAN_SIN_COCHERAS`).
+- Configuración inicial: `pasosDe(modalidad)` saca tipos de vehículo, tarifas y pases; el estado los
+  devuelve en `pasos` y terminar no los exige.
+- Frontend: `useTenant().ticketsHabilitados` es `false`. Sin Entradas y salidas, Panel (se arma con
+  estadías), Tarifas, Vehículos, Frecuentes, Tipos de vehículo, avisos de vehículos ni modo sin
+  conexión; esas páginas redirigen a Inquilinos (`exigirTickets`), que es su mostrador.
+- El asistente recibe la modalidad y no ofrece las consultas de vehículos activos ni de importes.
 
 ## Pruebas
 

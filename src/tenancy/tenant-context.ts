@@ -6,7 +6,7 @@ import { DataSource } from 'typeorm';
 // (el escáner) lo miran acá.
 // `modalidad`: la de la playa al resolver la solicitud (ver modalidad.ts). Sirve para el corte de
 // endpoints; las escrituras la vuelven a leer dentro de su transacción.
-export interface TenantScope { empresaId: string; playaId: string; userId: string; role?: string; platform?: boolean; suspendida?: boolean; modalidad?: 'CON_COBRO' | 'GRATUITO' }
+export interface TenantScope { empresaId: string; playaId: string; userId: string; role?: string; platform?: boolean; suspendida?: boolean; modalidad?: 'CON_COBRO' | 'GRATUITO' | 'SOLO_INQUILINOS' }
 export const tenantContext = new AsyncLocalStorage<TenantScope>();
 
 /** Every QueryRunner owns one pool connection. Set its scope before its first query,

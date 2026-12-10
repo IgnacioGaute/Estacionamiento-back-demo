@@ -4,7 +4,7 @@ import { EntityManager } from 'typeorm';
 import { TenantInterceptor, TenantAccessService } from './tenant-access';
 import { tenantContext, TenantScope } from './tenant-context';
 import { exigirCobro, modalidadParaIngreso } from './modalidad';
-import { FREE_MODE_BLOCKED } from './endpoint-policy';
+import { FREE_MODE_BLOCKED, SIN_TICKETS_BLOCKED } from './endpoint-policy';
 
 // El corte por modalidad vive en el interceptor (después de resolver la playa) y se repite dentro
 // de las transacciones de dinero. Acá se prueba la decisión; la carrera con el cambio de modalidad
@@ -96,5 +96,75 @@ describe('Modalidad dentro de la transacción', () => {
     await expect(tenantContext.run(scope('CON_COBRO'), () => modalidadParaIngreso(m as unknown as EntityManager))).resolves.toBe('GRATUITO');
     expect(m.query).toHaveBeenNthCalledWith(1, 'SELECT pg_advisory_xact_lock_shared(718903)');
     await expect(tenantContext.run(scope('CON_COBRO'), () => modalidadParaIngreso(manager(undefined) as unknown as EntityManager))).resolves.toBe('CON_COBRO');
+  });
+});
+
+describe('Solo cocheras mensuales', () => {
+  const soloInquilinos = (controller: string, handler: string, role = 'USER') => {
+    const access = { resolve: jest.fn().mockResolvedValue({ ...scope('CON_COBRO', role), modalidad: 'SOLO_INQUILINOS' }) } as unknown as TenantAccessService;
+    const req = { user: { userId: 'u' }, headers: {} };
+    const context = {
+      getType: () => 'http',
+      switchToHttp: () => ({ getRequest: () => req }),
+      getClass: () => ({ name: controller }),
+      getHandler: () => ({ name: handler }),
+    } as unknown as ExecutionContext;
+    return new TenantInterceptor(access).intercept(context, { handle: () => of('ok') }).then((obs) => lastValueFrom(obs));
+  };
+
+  test('entradas, salidas, tarifas, Día/Sem/Mes, escáner y modo sin conexión responden MODALIDAD_SOLO_INQUILINOS, para cualquier rol', async () => {
+    for (const role of ['USER', 'ADMIN', 'SUPER_ADMIN'])
+      for (const [controller, handler] of [
+        ['TicketsController', 'createRegistrationByPlate'],
+        ['TicketsController', 'create'],
+        ['TicketsController', 'closeRegistrationByPlate'],
+        ['TicketsController', 'registrarSalida'],
+        ['TicketsController', 'createRegistrationForDay'],
+        ['TicketsController', 'updateTariffPlan'],
+        ['TicketsController', 'createPriceBracket'],
+        ['TicketsController', 'prepareOffline'],
+        ['ScannerController', 'startScanner'],
+        ['PlateRecognitionController', 'scan'],
+      ]) {
+        const error = await soloInquilinos(controller, handler, role).catch((e) => e);
+        expect(error).toBeInstanceOf(ForbiddenException);
+        expect(error.getResponse()).toMatchObject({ code: 'MODALIDAD_SOLO_INQUILINOS' });
+      }
+  });
+
+  test('inquilinos, caja, turnos, MercadoPago, comprobantes y el historial siguen', async () => {
+    for (const [controller, handler] of [
+      ['CuentasController', 'registrarPago'],
+      ['CuentasController', 'emitirComprobante'],
+      ['TurnosController', 'open'],
+      ['TurnosController', 'close'],
+      ['BoxListsController', 'createOtherPayment'],
+      ['CobrosMercadoPagoController', 'crearCobro'],
+      ['VerificacionAliasController', 'iniciarCobro'],
+      ['TicketsController', 'getSchedule'],
+      ['TicketsController', 'updateSchedule'],
+      ['TicketsController', 'findAllRegistrations'],
+    ])
+      await expect(soloInquilinos(controller, handler, 'ADMIN')).resolves.toBe('ok');
+  });
+
+  test('con cobro y gratuita no los corta este criterio', async () => {
+    for (const [controller, handlers] of Object.entries(SIN_TICKETS_BLOCKED))
+      for (const handler of handlers) {
+        await expect(interceptar(controller, handler, 'CON_COBRO', 'ADMIN')).resolves.toBe('ok');
+        if (!FREE_MODE_BLOCKED[controller]?.includes(handler)) await expect(interceptar(controller, handler, 'GRATUITO', 'ADMIN')).resolves.toBe('ok');
+      }
+  });
+
+  test('un ingreso que empezó antes del cambio no entra: lo vuelve a comprobar dentro de la transacción', async () => {
+    const m = { query: jest.fn(async (sql: string) => (sql.startsWith('SELECT modalidad') ? [{ modalidad: 'SOLO_INQUILINOS' }] : [])) };
+    const error = await tenantContext.run(scope('CON_COBRO'), () => modalidadParaIngreso(m as unknown as EntityManager)).catch((e) => e);
+    expect(error).toBeInstanceOf(ForbiddenException);
+    expect(error.getResponse()).toMatchObject({ code: 'MODALIDAD_SOLO_INQUILINOS' });
+  });
+
+  test('cobra: exigirCobro la deja pasar', async () => {
+    const m = { query: jest.fn(async (sql: string) => (sql.startsWith('SELECT modalidad') ? [{ modalidad: 'SOLO_INQUILINOS' }] : [])) };
+    await expect(tenantContext.run(scope('CON_COBRO'), () => exigirCobro(m as unknown as EntityManager))).resolves.toBeUndefined();
   });
 });

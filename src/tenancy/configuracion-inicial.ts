@@ -11,6 +11,13 @@ export type PasoConfiguracion = (typeof PASOS_CONFIGURACION)[number];
 export const PASOS_OMITIBLES: readonly PasoConfiguracion[] = ['pases', 'turnos', 'mercadopago', 'usuarios'];
 export const PASOS_OBLIGATORIOS = PASOS_CONFIGURACION.filter((paso) => !PASOS_OMITIBLES.includes(paso));
 
+// Los pasos que aplican a la playa según su modalidad: una playa solo de cocheras mensuales no
+// recibe vehículos de rotación, así que no tiene tipos de vehículo, tarifas ni pases.
+const SIN_ROTACION: readonly PasoConfiguracion[] = ['vehiculos', 'tarifas', 'pases'];
+export function pasosDe(modalidad?: string | null): PasoConfiguracion[] {
+  return PASOS_CONFIGURACION.filter((paso) => modalidad !== 'SOLO_INQUILINOS' || !SIN_ROTACION.includes(paso));
+}
+
 // Una playa sin `terminadaEn` todavía no terminó su configuración. Las que ya existían cuando
 // apareció este recorrido se marcaron terminadas en la migración ConfiguracionInicial.
 export type ConfiguracionInicial = {
@@ -30,7 +37,12 @@ export type AvanceConfiguracion = {
 const sinRepetir = (pasos: PasoConfiguracion[]) => PASOS_CONFIGURACION.filter((paso) => pasos.includes(paso));
 
 /** El avance nuevo a partir del guardado. Un paso hecho deja de figurar como omitido y viceversa. */
-export function aplicarAvance(actual: ConfiguracionInicial | null | undefined, cambio: AvanceConfiguracion, ahora: Date): ConfiguracionInicial {
+export function aplicarAvance(
+  actual: ConfiguracionInicial | null | undefined,
+  cambio: AvanceConfiguracion,
+  ahora: Date,
+  pasos: readonly PasoConfiguracion[] = PASOS_CONFIGURACION,
+): ConfiguracionInicial {
   const siguiente: ConfiguracionInicial = { ...(actual ?? {}) };
   let hechos = [...(actual?.hechos ?? [])];
   let omitidos = [...(actual?.omitidos ?? [])];
@@ -48,7 +60,7 @@ export function aplicarAvance(actual: ConfiguracionInicial | null | undefined, c
   siguiente.omitidos = sinRepetir(omitidos);
   if (cambio.paso) siguiente.paso = cambio.paso;
   if (cambio.terminar) {
-    const faltan = PASOS_OBLIGATORIOS.filter((paso) => !siguiente.hechos!.includes(paso));
+    const faltan = PASOS_OBLIGATORIOS.filter((paso) => pasos.includes(paso) && !siguiente.hechos!.includes(paso));
     if (faltan.length)
       throw new BadRequestException({ code: 'CONFIGURACION_INCOMPLETA', message: 'Faltan pasos para terminar la configuración.', faltan });
     // Terminar es una sola vez: volver a pedirlo no cambia la fecha.

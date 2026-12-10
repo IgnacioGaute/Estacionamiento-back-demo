@@ -1,5 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
-import { aplicarAvance } from './configuracion-inicial';
+import { aplicarAvance, pasosDe } from './configuracion-inicial';
 
 const ahora = new Date('2026-11-02T15:00:00.000Z');
 
@@ -36,5 +36,20 @@ describe('aplicarAvance', () => {
     const terminada = aplicarAvance({ hechos: [...casi.hechos] }, { hecho: 'tarifas', omitido: 'usuarios', terminar: true }, ahora);
     expect(terminada.terminadaEn).toBe(ahora.toISOString());
     expect(aplicarAvance(terminada, { terminar: true }, new Date('2026-12-01T00:00:00Z')).terminadaEn).toBe(ahora.toISOString());
+  });
+});
+
+describe('pasosDe', () => {
+  it('una playa solo de cocheras mensuales no tiene tipos de vehículo, tarifas ni pases', () => {
+    expect(pasosDe('SOLO_INQUILINOS')).toEqual(['nombre', 'ubicacion', 'turnos', 'mercadopago', 'usuarios']);
+    expect(pasosDe('CON_COBRO')).toEqual(['nombre', 'ubicacion', 'vehiculos', 'tarifas', 'pases', 'turnos', 'mercadopago', 'usuarios']);
+    expect(pasosDe(undefined)).toEqual(pasosDe('CON_COBRO'));
+  });
+
+  it('termina sin tipos de vehículo ni tarifas cuando no aplican', () => {
+    const pasos = pasosDe('SOLO_INQUILINOS');
+    const estado = aplicarAvance({ hechos: ['nombre', 'ubicacion'] }, { terminar: true }, ahora, pasos);
+    expect(estado.terminadaEn).toBe(ahora.toISOString());
+    expect(() => aplicarAvance({ hechos: ['nombre', 'ubicacion'] }, { terminar: true }, ahora)).toThrow(BadRequestException);
   });
 });

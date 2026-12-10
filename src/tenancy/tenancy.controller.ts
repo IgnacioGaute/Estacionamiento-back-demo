@@ -29,7 +29,8 @@ import { AuthenticatedRequest } from 'src/types/request';
 import { SuscripcionesService } from 'src/saas/suscripciones.service';
 import { hoyAR } from 'src/saas/estado-cuenta';
 import { ParseUUIDPipe } from '@nestjs/common';
-import { CambiarModalidadDto } from './dto/cambiar-modalidad.dto';
+import { CambiarModalidadDto, PrevisualizarModalidadDto } from './dto/cambiar-modalidad.dto';
+import { NOMBRE_MODALIDAD, normalizarModalidad } from './modalidad';
 import { PlayaConfigGateway } from './playa-config.gateway';
 
 // Administración de la plataforma. El guard exige super admin en TODAS las rutas y, a
@@ -292,12 +293,14 @@ export class TenancyController {
   }
 
   // Qué bloquea o conviene saber antes de cambiar la modalidad de la playa (ver cambiarModalidad).
+  // `destino` es la modalidad elegida; sin él, la de siempre (gratuita desde con cobro, y con cobro
+  // desde las demás).
   @Get('playas/:id/modalidad')
-  previsualizarModalidad(@Param('id', ParseUUIDPipe) id: string) {
-    return this.tenancyService.previsualizarModalidad(id);
+  previsualizarModalidad(@Param('id', ParseUUIDPipe) id: string, @Query() q: PrevisualizarModalidadDto) {
+    return this.tenancyService.previsualizarModalidad(id, q.destino);
   }
 
-  // Con cobro / Gratuito. Exclusivo del super admin (el guard de la clase) y con su propia ruta:
+  // Con cobro / Gratuito / Solo cocheras mensuales. Exclusivo del super admin (el guard de la clase) y con su propia ruta:
   // updatePlaya no la acepta, porque el cambio verifica pendientes y no es una edición de datos.
   @Patch('playas/:id/modalidad')
   async cambiarModalidad(
@@ -307,7 +310,7 @@ export class TenancyController {
   ) {
     const resultado = await this.tenancyService.cambiarModalidad(id, dto.modalidad);
     if (resultado.cambio) {
-      const nombre = (m: string) => (m === 'GRATUITO' ? 'Gratuito' : 'Con cobro');
+      const nombre = (m: string) => NOMBRE_MODALIDAD[normalizarModalidad(m)];
       await this.tenancyService.registrarAuditoria({
         empresaId: resultado.playa.empresaId,
         playaId: id,

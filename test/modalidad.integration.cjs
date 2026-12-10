@@ -99,6 +99,7 @@ before(async () => {
       ['1790000044000-datos-cliente-estadia', 'DatosClienteEstadia1790000044000'],
       ['1790000045000-qr-plan', 'QrPlan1790000045000'],
       ['1790000046000-origen-registro', 'OrigenRegistro1790000046000'],
+      ['1790000061000-solo-inquilinos', 'SoloInquilinos1790000061000'],
     ]) await new (load('database/migrations/' + file, name))().up(runner);
   } finally { await runner.release(); }
   installTenantConnections(ds);
@@ -576,4 +577,58 @@ test('ingresos digitales y su reversión también se cortan dentro de la transac
   await assert.rejects(scoped({ empresaId: gratis.empresaId, playaId: gratis.id, userId: adminA.id }, () =>
     ds.transaction((m) => recordDigital(m, -500, 'TRANSFER', 'Reversión de prueba', adminA.id))), (e) => e.getResponse().code === 'MODALIDAD_GRATUITA');
   assert.equal(await contar('turno_payments', gratis.id), 0);
+});
+
+test('solo cocheras mensuales: exige Inquilinos y nada adentro; después no entra ni sale nada y siguen las lecturas', async () => {
+  const mensuales = await ds.getRepository(Playa).save({ nombre: 'Mensuales', empresaId: cobra.empresaId });
+  await http('post', '/tickets/vehicle-types', adminA, mensuales.id).send({ code: 'AUTO', name: 'Auto' }).expect(201);
+  await http('post', '/tickets/priceBrackets', adminA, mensuales.id).send({ vehicleType: 'AUTO', label: 'Hora', uptoMinutes: 60, price: 1000 }).expect(201);
+  const adentro = (await http('post', '/tickets/registrations/by-plate', adminA, mensuales.id).send({ licensePlate: 'MES001', vehicleType: 'AUTO' }).expect(201)).body;
+
+  const previa = (await http('get', `/tenancy/playas/${mensuales.id}/modalidad?destino=SOLO_INQUILINOS`, root_).expect(200)).body;
+  assert.deepEqual([previa.modalidad, previa.destino], ['CON_COBRO', 'SOLO_INQUILINOS']);
+  assert.deepEqual(previa.bloqueos.map((b) => b.code).sort(), ['ESTADIAS_ADENTRO', 'INQUILINOS_DESACTIVADOS']);
+  // Sin destino, la vista previa sigue proponiendo la de siempre.
+  assert.equal((await http('get', `/tenancy/playas/${mensuales.id}/modalidad`, root_).expect(200)).body.destino, 'GRATUITO');
+  const rechazo = await modalidad(mensuales.id, 'SOLO_INQUILINOS').expect(409);
+  assert.equal(rechazo.body.code, 'MODALIDAD_CON_PENDIENTES');
+  assert.match(rechazo.body.message, /Solo cocheras mensuales/);
+
+  // Se resuelven como en la operación: se activa Inquilinos y el auto cargado por error se borra.
+  await http('patch', `/tenancy/playas/${mensuales.id}`, root_).send({ modulos: { inquilinos: true } }).expect(200);
+  await http('delete', `/tickets/registrations/${adentro.id}`, adminA, mensuales.id).expect(200);
+  await modalidad(mensuales.id, 'SOLO_INQUILINOS').expect(200);
+  const auditoria = await ds.query(`SELECT entidad FROM audit_log WHERE "playaId" = $1 AND accion = 'PLAYA_MODALIDAD'`, [mensuales.id]);
+  assert.match(auditoria[0].entidad, /Con cobro → Solo cocheras mensuales/);
+  const ctx = await http('get', '/tenant/context', adminA).expect(200);
+  assert.equal(ctx.body.playas.find((p) => p.id === mensuales.id).modalidad, 'SOLO_INQUILINOS');
+
+  // Nada de rotación, para ningún rol; ni siquiera el super admin operando la playa.
+  for (const who of [adminA, root_]) {
+    const entrada = await http('post', '/tickets/registrations/by-plate', who, mensuales.id).send({ licensePlate: 'MES002', vehicleType: 'AUTO' }).expect(403);
+    assert.equal(entrada.body.code, 'MODALIDAD_SOLO_INQUILINOS');
+  }
+  for (const [method, route, body] of [
+    ['post', '/tickets/priceBrackets', { vehicleType: 'AUTO', label: 'Extra', price: 1000, recurringUnitMinutes: 60, recurringPriceMode: 'FIXED' }],
+    ['post', '/tickets/offline/prepare', { deviceId: 'equipo-mensuales-0001' }],
+    ['post', '/scanner/start-scanner', { barCode: '12345678901' }],
+  ]) {
+    const r = await http(method, route, adminA, mensuales.id).send(body);
+    assert.equal(r.status, 403, `${method} ${route}`);
+    assert.equal(r.body.code, 'MODALIDAD_SOLO_INQUILINOS', `${method} ${route}`);
+  }
+  assert.equal(await contar('ticket_registrations', mensuales.id), 0);
+  // La historia y la configuración que comparten los recibos de inquilinos siguen.
+  await http('get', '/tickets/registrations', adminA, mensuales.id).expect(200);
+  await http('get', '/tickets/schedule-settings', adminA, mensuales.id).expect(200);
+  // Un ingreso que se colara por otro camino lo frena la transacción.
+  const { TicketsService } = require('../dist/tickets/tickets.service');
+  await assert.rejects(scoped({ empresaId: mensuales.empresaId, playaId: mensuales.id, userId: adminA.id, role: 'ADMIN' }, () =>
+    app.get(TicketsService).createRegistrationByPlate({ licensePlate: 'MES003', vehicleType: 'AUTO' }, adminA.id)), (e) => e.getResponse?.().code === 'MODALIDAD_SOLO_INQUILINOS');
+  // Inquilinos no se puede apagar mientras sea solo de cocheras mensuales.
+  const apagar = await http('patch', `/tenancy/playas/${mensuales.id}`, root_).send({ modulos: { inquilinos: false } }).expect(400);
+  assert.equal(apagar.body.code, 'INQUILINOS_REQUERIDOS');
+  // Volver a cobrar estadías no tiene bloqueos.
+  await modalidad(mensuales.id, 'CON_COBRO').expect(200);
+  await http('post', '/tickets/registrations/by-plate', adminA, mensuales.id).send({ licensePlate: 'MES004', vehicleType: 'AUTO' }).expect(201);
 });

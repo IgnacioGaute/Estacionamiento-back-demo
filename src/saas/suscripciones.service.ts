@@ -804,13 +804,19 @@ export class SuscripcionesService {
   ) {
     await this.enCuenta(empresaId, async (m, cuenta) => {
       const [playa] = await m.query(
-        'SELECT id, nombre, modulos FROM playas WHERE id = $1 AND "empresaId" = $2',
+        'SELECT id, nombre, modulos, modalidad FROM playas WHERE id = $1 AND "empresaId" = $2',
         [playaId, empresaId],
       );
       if (!playa)
         throw new NotFoundException('La playa no es de esta empresa.');
       const plan = await m.getRepository(Plan).findOneBy({ id: dto.planId });
       if (!plan) throw new NotFoundException('Plan no encontrado.');
+      // Sin cocheras el plan apagaría Inquilinos, lo único que usa una playa así.
+      if (playa.modalidad === 'SOLO_INQUILINOS' && !plan.incluyeCocheras)
+        throw new BadRequestException({
+          code: 'PLAN_SIN_COCHERAS',
+          message: 'Esta playa trabaja solo con cocheras mensuales: elegí un plan con cocheras o cambiale primero la modalidad.',
+        });
       const repo = m.getRepository(PlanDePlaya);
       const actual = await repo.findOne({
         where: { playaId },

@@ -251,3 +251,52 @@ export const FREE_MODE_BLOCKED: Record<string, readonly string[]> = {
     'aceptarCondiciones',
   ],
 };
+
+// Lo que una playa «Solo cocheras mensuales» no puede hacer: no tiene vehículos de rotación, así
+// que no hay entradas, salidas, tarifas por hora, estadías por día, semana o mes, escáner de
+// patentes ni modo sin conexión (que solo registra estadías). Siguen Inquilinos, caja, turnos,
+// MercadoPago y comprobantes (los recibos de los inquilinos usan la misma configuración). Las
+// lecturas quedan abiertas: la historia de cuando la playa tenía estadías se sigue consultando.
+// El ingreso lo vuelve a comprobar dentro de su transacción (modalidadParaIngreso).
+export const SIN_TICKETS_BLOCKED: Record<string, readonly string[]> = {
+  TicketsController: [
+    'updateTariffPlan',
+    'simulateTariffPlan',
+    'prepareOffline',
+    'issueParkingReceipt',
+    'create',
+    'createVehicleType',
+    'updateVehicleType',
+    'createRegistrationForDay',
+    'retireRegistrationsForDay',
+    'updateTicketStatus',
+    'update',
+    'addAdvancePayment',
+    'previewPlannedPrice',
+    'remove',
+    'removeRegistrationForDay',
+    'createTicketPrice',
+    'updateTicketPrice',
+    'removeTicketPrice',
+    'simulatePrice',
+    'previewPrice',
+    'createPriceBracket',
+    'updatePriceBracket',
+    'removePriceBracket',
+    'createRegistrationByPlate',
+    'marcarOrigenSalida',
+    'registrarSalida',
+    'tarifasSinEntrada',
+    'opcionesSalidaAnterior',
+    'discountRegistration',
+    'pagoParcial',
+    'corregirEntrada',
+    'corregirDatos',
+    'closeRegistrationByPlate',
+    'registrarSalidaAnterior',
+    'eliminarEstadia',
+    'createRegistrationPrueba',
+  ],
+  ScannerController: ['startScanner'],
+  PlateRecognitionController: ['scan', 'detectarTipo'],
+};

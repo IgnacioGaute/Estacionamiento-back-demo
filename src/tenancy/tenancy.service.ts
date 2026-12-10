@@ -13,7 +13,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, In, Repository } from 'typeorm';
-import { esGratuita, Modalidad } from './modalidad';
+import { Modalidad, NOMBRE_MODALIDAD, normalizarModalidad } from './modalidad';
 import { Empresa } from './entities/empresa.entity';
 import { Playa } from './entities/playa.entity';
 import { UsuarioPlaya } from './entities/usuario-playa.entity';
@@ -259,6 +259,12 @@ export class TenancyService {
     const { modulos, ...datos } = dto;
     // Con plan asignado, las cocheras mensuales las define el plan: para prenderlas o apagarlas
     // se cambia el plan, que además cambia lo que paga.
+    // Una playa solo de cocheras mensuales sin Inquilinos no tendría nada para usar.
+    if (modulos?.inquilinos === false && playa.modalidad === 'SOLO_INQUILINOS')
+      throw new BadRequestException({
+        code: 'INQUILINOS_REQUERIDOS',
+        message: 'Esta playa trabaja solo con cocheras mensuales: para quitar Inquilinos, primero cambiale la modalidad.',
+      });
     if (modulos?.inquilinos !== undefined) {
       const [linea] = await this.dataSource.query(
         `SELECT p."incluyeCocheras" FROM suscripcion_playas sp JOIN planes p ON p.id = sp."planId"
@@ -320,6 +326,22 @@ export class TenancyService {
         'Recibos de clientes mensuales pendientes: quedan como están, sin cobrarse mientras la playa sea gratuita.');
       agregar(avisos, 'CONTINGENCIAS_ACTIVAS', await contar(`SELECT count(*) AS n FROM offline_sessions WHERE "playaId" = $1 AND active = true AND "expiresAt" > now()`),
         'Equipos con el modo sin conexión preparado: confirmá que no tengan entradas o cobros sin sincronizar. Lo que sincronicen después del cambio queda pendiente para revisión, y para registrarlo hay que volver un momento a Con cobro.');
+    } else if (destino === 'SOLO_INQUILINOS') {
+      // Sin vehículos de rotación: nada puede quedar adentro ni esperando un cobro de estadía, y la
+      // sección Inquilinos tiene que estar activada (es lo único que la playa va a usar).
+      const [playa] = await manager.query('SELECT modulos FROM playas WHERE id = $1', [playaId]);
+      agregar(bloqueos, 'INQUILINOS_DESACTIVADOS', playa?.modulos?.inquilinos ? 0 : 1,
+        'La playa no tiene Inquilinos activado: activalo en la columna Inquilinos de esta pestaña (o asigná un plan con cocheras).');
+      agregar(bloqueos, 'ESTADIAS_ADENTRO', await contar(`SELECT count(*) AS n FROM ticket_registrations WHERE "playaId" = $1 AND "departureTime" IS NULL`),
+        'Vehículos adentro: registrá su salida (o esperá a que salgan) antes del cambio.');
+      agregar(bloqueos, 'ABONOS_SIN_RETIRAR', await contar(`SELECT count(*) AS n FROM ticket_registration_for_days WHERE "playaId" = $1 AND COALESCE(retired, false) = false`),
+        'Estadías por día, semana o mes sin retirar: registrá su salida (y su cobro si falta) antes del cambio.');
+      agregar(bloqueos, 'COBROS_PENDIENTES', await contar(
+        `SELECT (SELECT count(*) FROM cobros_mercadopago WHERE "playaId" = $1 AND estado = 'PENDIENTE' AND tipo <> 'INQUILINO')
+              + (SELECT count(*) FROM cobros_transferencia WHERE "playaId" = $1 AND estado IN ('ESPERANDO', 'REVISION') AND tipo <> 'INQUILINO') AS n`),
+        'Cobros de estadías por QR o al alias esperando el pago: esperá que se acrediten o cancelalos desde Cobrar salida.');
+      agregar(avisos, 'CONTINGENCIAS_ACTIVAS', await contar(`SELECT count(*) AS n FROM offline_sessions WHERE "playaId" = $1 AND active = true AND "expiresAt" > now()`),
+        'Equipos con el modo sin conexión preparado: confirmá que no tengan entradas sin sincronizar. Lo que sincronicen después del cambio queda pendiente para revisión.');
     } else {
       agregar(avisos, 'ESTADIAS_GRATUITAS', await contar(`SELECT count(*) AS n FROM ticket_registrations WHERE "playaId" = $1 AND "departureTime" IS NULL AND modalidad = 'GRATUITO'`),
         'Vehículos adentro que ingresaron gratis: van a salir sin cargo, con «Registrar salida».');
@@ -331,11 +353,11 @@ export class TenancyService {
     return { bloqueos, avisos };
   }
 
-  async previsualizarModalidad(playaId: string) {
+  async previsualizarModalidad(playaId: string, elegido?: Modalidad) {
     const playa = await this.playaRepository.findOne({ where: { id: playaId } });
     if (!playa) throw new NotFoundException('Playa no encontrada.');
-    const modalidad: Modalidad = esGratuita(playa.modalidad) ? 'GRATUITO' : 'CON_COBRO';
-    const destino: Modalidad = modalidad === 'GRATUITO' ? 'CON_COBRO' : 'GRATUITO';
+    const modalidad = normalizarModalidad(playa.modalidad);
+    const destino: Modalidad = elegido ?? (modalidad === 'CON_COBRO' ? 'GRATUITO' : 'CON_COBRO');
     return { modalidad, destino, ...(await this.pendientesDeModalidad(this.dataSource.manager, playaId, destino)) };
   }
 
@@ -354,13 +376,13 @@ export class TenancyService {
       await bloquearCaja(manager, playaId);
       const playa = await manager.getRepository(Playa).findOne({ where: { id: playaId }, lock: { mode: 'pessimistic_write' } });
       if (!playa) throw new NotFoundException('Playa no encontrada.');
-      const anterior: Modalidad = esGratuita(playa.modalidad) ? 'GRATUITO' : 'CON_COBRO';
+      const anterior = normalizarModalidad(playa.modalidad);
       const pendientes = await this.pendientesDeModalidad(manager, playaId, destino);
       if (anterior === destino) return { playa, anterior, cambio: false, ...pendientes };
       if (pendientes.bloqueos.length)
         throw new ConflictException({
           code: 'MODALIDAD_CON_PENDIENTES',
-          message: `No se puede pasar «${playa.nombre}» a modalidad gratuita todavía: ${pendientes.bloqueos.map((b) => b.mensaje).join(' ')}`,
+          message: `No se puede pasar «${playa.nombre}» a ${NOMBRE_MODALIDAD[destino]} todavía: ${pendientes.bloqueos.map((b) => b.mensaje).join(' ')}`,
           bloqueos: pendientes.bloqueos,
         });
       await manager.getRepository(Playa).update({ id: playaId }, { modalidad: destino });
@@ -607,9 +629,10 @@ export class TenancyService {
           estadiasAbiertas: estadia?.abiertas ?? 0,
           turnosAbiertos: porPlaya(turnos, playa.id)?.abiertos ?? 0,
           // Sin franjas de precio no se puede registrar una entrada: es el aviso más útil del panel.
-          // Una playa gratuita no las necesita (sus ingresos no capturan tarifas): no se avisa.
-          tieneTarifas: esGratuita(playa.modalidad) || (porPlaya(tarifas, playa.id)?.brackets ?? 0) > 0,
-          modalidad: esGratuita(playa.modalidad) ? 'GRATUITO' : 'CON_COBRO',
+          // Una playa gratuita (sus ingresos no capturan tarifas) o solo de cocheras mensuales (no
+          // tiene ingresos) no las necesita: no se avisa.
+          tieneTarifas: normalizarModalidad(playa.modalidad) !== 'CON_COBRO' || (porPlaya(tarifas, playa.id)?.brackets ?? 0) > 0,
+          modalidad: normalizarModalidad(playa.modalidad),
           ultimaOperacion: ultima ? ultima.toISOString() : null,
           comprobantes: {
             whatsapp: !!entrega?.whatsapp,

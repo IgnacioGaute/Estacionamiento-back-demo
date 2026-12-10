@@ -17,8 +17,8 @@ import { DataSource } from 'typeorm';
 import { Observable } from 'rxjs';
 import { JwtAuthGuard } from '../utils/guards/auth.guard';
 import { tenantContext, TenantScope } from './tenant-context';
-import { FREE_MODE_BLOCKED, OPERATOR_ENDPOINTS, SUSPENDED_ENDPOINTS } from './endpoint-policy';
-import { esGratuita, modalidadGratuita } from './modalidad';
+import { FREE_MODE_BLOCKED, OPERATOR_ENDPOINTS, SIN_TICKETS_BLOCKED, SUSPENDED_ENDPOINTS } from './endpoint-policy';
+import { modalidadGratuita, modalidadSoloInquilinos, normalizarModalidad } from './modalidad';
 import { SuscripcionesService } from '../saas/suscripciones.service';
 import { limitLogin } from '../auth/login-limiter';
 import { alprConfigurado } from '../plate-recognition/alpr';
@@ -179,7 +179,7 @@ export class TenantAccessService {
       // Elegir una playa no habilita el bypass global de RLS de la consola de plataforma.
       platform: false,
       suspendida: context.empresa?.estado === 'SUSPENDIDA',
-      modalidad: esGratuita(playa.modalidad) ? 'GRATUITO' : 'CON_COBRO',
+      modalidad: normalizarModalidad(playa.modalidad),
     };
   }
 }
@@ -291,6 +291,12 @@ export class TenantInterceptor implements NestInterceptor {
       FREE_MODE_BLOCKED[controller]?.includes(context.getHandler().name)
     )
       throw modalidadGratuita();
+    // Solo cocheras mensuales: sin entradas, salidas ni tarifas por hora.
+    if (
+      scope.modalidad === 'SOLO_INQUILINOS' &&
+      SIN_TICKETS_BLOCKED[controller]?.includes(context.getHandler().name)
+    )
+      throw modalidadSoloInquilinos();
     return new Observable((subscriber) =>
       tenantContext.run(scope, () => {
         const subscription = next.handle().subscribe(subscriber);

@@ -103,3 +103,8 @@ as finished; new playas start with `{}`.
 `FREE_MODE_BLOCKED` (`endpoint-policy.ts`, class + handler like the other lists) when the playa is GRATUITO, for every
 role. A new money or receipt handler must be added there; `endpoint-policy.spec.ts` checks the names. Money funnels
 re-check inside their transaction with `exigirCobro` (`src/tenancy/modalidad.ts`). See `docs/modalidad-gratuita.md`.
+
+A third value, SOLO_INQUILINOS («Solo cocheras mensuales»), keeps money (inquilinos, caja, turnos, MercadoPago) and
+drops rotation: `TenantInterceptor` answers `403 MODALIDAD_SOLO_INQUILINOS` to the handlers in `SIN_TICKETS_BLOCKED`
+(entries, exits, hourly tariffs, Día/Sem/Mes, scanner, plate recognition, offline prepare). `modalidadParaIngreso`
+re-checks inside the entry transaction. A new stay or tariff handler must be added to that list.

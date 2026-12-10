@@ -91,6 +91,7 @@ before(async () => {
       ['1790000045000-qr-plan', 'QrPlan1790000045000'],
       ['1790000046000-origen-registro', 'OrigenRegistro1790000046000'],
       ['1790000047000-configuracion-inicial', 'ConfiguracionInicial1790000047000'],
+      ['1790000061000-solo-inquilinos', 'SoloInquilinos1790000061000'],
     ]) await new (load('database/migrations/' + file, name))().up(runner);
   } finally { await runner.release(); }
   installTenantConnections(ds);
@@ -168,7 +169,11 @@ test('la migración marca terminadas las playas que ya existían y las nuevas ar
 
 test('el administrador guarda nombre y dirección; queda registrado el avance', async () => {
   const inicio = (await http('get', '/configuracion-inicial', adminA, nueva.id).expect(200)).body;
-  assert.deepEqual(inicio, { playa: { id: nueva.id, nombre: 'Playa sin configurar', direccion: null }, configuracion: {} });
+  assert.deepEqual(inicio, {
+    playa: { id: nueva.id, nombre: 'Playa sin configurar', direccion: null },
+    configuracion: {},
+    pasos: ['nombre', 'ubicacion', 'vehiculos', 'tarifas', 'pases', 'turnos', 'mercadopago', 'usuarios'],
+  });
   const conNombre = (await http('patch', '/configuracion-inicial/playa', adminA, nueva.id).send({ nombre: '  Playa Centro  ' }).expect(200)).body;
   assert.equal(conNombre.playa.nombre, 'Playa Centro');
   assert.deepEqual(conNombre.configuracion.hechos, ['nombre']);
@@ -213,4 +218,19 @@ test('pasos obligatorios, omitibles y terminar', async () => {
   assert.ok(terminada.terminadaEn);
   assert.equal(await pendiente(adminA, nueva.id), false);
   assert.equal(await pendiente(operador, nueva.id), false);
+});
+
+test('una playa nueva solo de cocheras mensuales no pide tipos de vehículo, tarifas ni pases', async () => {
+  const empresaId = (await ds.getRepository(Playa).findOneBy({ id: nueva.id })).empresaId;
+  const mensual = (await http('post', `/tenancy/empresas/${empresaId}/playas`, superAdmin).send({ nombre: 'Cocheras' }).expect(201)).body;
+  await http('patch', `/tenancy/playas/${mensual.id}`, superAdmin).send({ modulos: { inquilinos: true } }).expect(200);
+  await http('patch', `/tenancy/playas/${mensual.id}/modalidad`, superAdmin).send({ modalidad: 'SOLO_INQUILINOS' }).expect(200);
+  const estado = (await http('get', '/configuracion-inicial', adminA, mensual.id).expect(200)).body;
+  assert.deepEqual(estado.pasos, ['nombre', 'ubicacion', 'turnos', 'mercadopago', 'usuarios']);
+  const avance = (body) => http('patch', '/configuracion-inicial/avance', adminA, mensual.id).send(body);
+  assert.deepEqual((await avance({ terminar: true }).expect(400)).body.faltan, ['nombre', 'ubicacion']);
+  await http('patch', '/configuracion-inicial/playa', adminA, mensual.id).send({ nombre: 'Cocheras Centro', direccion: 'Belgrano 100, Mendoza' }).expect(200);
+  const terminada = (await avance({ terminar: true }).expect(200)).body.configuracion;
+  assert.ok(terminada.terminadaEn);
+  assert.equal(await pendiente(adminA, mensual.id), false);
 });
