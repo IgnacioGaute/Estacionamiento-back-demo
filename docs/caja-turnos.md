@@ -87,6 +87,13 @@ Desde la franja, «Corregir» abre **Corregir registro** sobre ese cobro (tambi�
 
 ## Corte diario y sueldo
 
+> **Sueldo apagado (desde 2026-12-10).** El retiro de sueldo no se usa por ahora: `SUELDOS_ACTIVOS = false`
+> en `src/turnos/sueldos.ts` (backend) y `src/lib/sueldos.ts` (frontend). Configuración → Turnos de caja no
+> muestra la pregunta del sueldo (el recorrido tiene tres pasos y Cajas guarda al terminar) y el cierre no
+> ofrece «Retirar mi sueldo». Un turno nuevo no prevé sueldo y uno abierto antes con sueldo previsto cierra
+> sin retirarlo y sin alerta. La configuración de cada playa y el historial quedan guardados: para volver a
+> usarlo se prenden las dos constantes. Lo que sigue describe el funcionamiento con el sueldo prendido.
+
 En Configuración → Operación → Turnos → Sueldo, administración habilita el retiro y elige por separado qué usuarios lo cobran y su importe por jornada. Un usuario sin importe configurado no retira sueldo ni recibe una alerta por falta de efectivo. Los usuarios nuevos quedan sin retiro. La configuración corresponde a la playa actual y sólo admite usuarios de su empresa habilitados para operar allí.
 
 El importe individual se copia al abrir la jornada: cambiarlo o desactivarlo afecta a jornadas nuevas, no a turnos ya abiertos ni a sus continuaciones de medianoche. `sueldosPorUsuario` guarda los pares `{ usuarioId, importe }`; una lista vacía deja a todos sin retiro. `sueldoAutomatico` conserva el interruptor general. `sueldoPorTurno` queda como dato de compatibilidad, pero ya no determina el retiro. La migración 1790000041000 conserva el importe anterior para los usuarios existentes habilitados en cada playa, sin modificar turnos ni movimientos históricos.

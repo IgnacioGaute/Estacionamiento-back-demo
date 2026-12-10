@@ -28,6 +28,10 @@ const MovimientosService = load('movimientos/movimientos.service', 'MovimientosS
 const BoxListsService = load('box-lists/box-lists.service', 'BoxListsService');
 const ScannerService = load('scanner/scanner.service', 'ScannerService');
 const { tenantContext } = require('../dist/tenancy/tenant-context');
+// El retiro de sueldo está apagado en el producto (src/turnos/sueldos.ts). Estas pruebas cubren el
+// funcionamiento prendido, para cuando vuelva; la de «sueldo apagado» cubre el de hoy.
+const { SUELDOS } = require('../dist/turnos/sueldos');
+SUELDOS.activos = true;
 function test(name, options, fn) {
   if (typeof options === 'function') { fn = options; options = {}; }
   return nodeTest(name, options, (...args) => tenantContext.run({ userId: user.id, role: 'ADMIN' }, () => fn(...args)));
@@ -275,6 +279,30 @@ test('sueldos individuales: importes distintos, usuario sin retiro y jornadas co
   await closeCash(user.id, 15000);
   await shifts.saveCaja({ nombre: 'Caja B', activa: false }, cajaB.id);
   await shifts.saveCaja({ nombre: 'Caja C', activa: false }, cajaC.id);
+});
+
+test('sueldo apagado: el turno no lo prevé, el que lo tenía previsto cierra sin retirarlo y sin alerta', async () => {
+  await tickets.updateSchedule({ shiftsEnabled: true, sueldoAutomatico: true, sueldosPorUsuario: [{ usuarioId: user.id, importe: 10000 }] });
+  try {
+    // Abierto con el sueldo prendido: queda previsto.
+    const previo = await openCash(user.id, (await principal()).efectivoDisponible);
+    assert.equal(previo.sueldoPrevisto, 10000);
+    await cash(user.id, 50000);
+    SUELDOS.activos = false;
+    assert.equal((await context(user.id)).sueldoSugerido ?? 0, 0);
+    const cerrado = await closeCash(user.id, 0);
+    assert.equal(cerrado.sueldoRetirado, 0);
+    assert.equal(cerrado.alertaSueldo, null);
+    assert.equal(await ds.getRepository(SessionMovement).count({ where: { turnoId: previo.id, tipo: 'SUELDO' } }), 0);
+    // Uno nuevo no lo prevé, aunque la configuración siga guardada.
+    const nuevo = await openCash(user.id, (await principal()).efectivoDisponible);
+    assert.equal(nuevo.sueldoPrevisto, 0);
+    assert.equal((await tickets.getSchedule()).sueldoAutomatico, true);
+    await closeCash(user.id, 0);
+  } finally {
+    SUELDOS.activos = true;
+    await tickets.updateSchedule({ sueldoAutomatico: false, sueldosPorUsuario: [] });
+  }
 });
 
 test('sueldos: migración conserva importes, limita usuarios por empresa/playa y no pisa cambios', async () => {

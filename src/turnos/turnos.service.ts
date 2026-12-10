@@ -2,7 +2,7 @@ import { bloquearCaja } from './bloqueo-caja';
 import { efectivoEnCaja, efectivoEsquemaAnterior } from './libro-turno';
 import { operationContext, operationNow, operationTransaction } from 'src/common/operation-context';
 import { publishAutomaticNote } from 'src/notes/automatic-note';
-import { usuariosConSueldoConfigurable } from './sueldos';
+import { SUELDOS, usuariosConSueldoConfigurable } from './sueldos';
 import { exitCount, guardarFoto, operatorShift, rolloverShifts, occupancyAt, salaryWithdrawal, shiftSummary, sumarResumenes, SHIFT_TZ } from './turno-book';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -118,7 +118,7 @@ export class TurnosService {
     // contar. Se pide aparte, al cargar el conteo (ver conciliacion()).
     const disponible = await this.cashTotal(turno, manager);
     return { ...base, resumen, efectivoDisponible: disponible, efectivoOperado: resumen?.efectivoNeto ?? 0,
-      sueldoSugerido: salaryWithdrawal(disponible, caja?.fondoObjetivo ?? 0, turno.sueldoPrevisto) };
+      sueldoSugerido: salaryWithdrawal(disponible, caja?.fondoObjetivo ?? 0, SUELDOS.activos ? turno.sueldoPrevisto : 0) };
   }
 
   async getCashContext(usuarioId = tenantContext.getStore()?.userId) {
@@ -280,7 +280,7 @@ export class TurnosService {
       if (!operator) throw new NotFoundException('Operador no encontrado.');
       const turno = await repo.save(repo.create({ usuarioApertura: { id: usuarioId }, cajaId: caja.id, cashSessionId: session.id,
         ...(operationContext.getStore() ? { id: operationContext.getStore()!.resourceId, fechaApertura: operationNow() } : {}),
-        fechaOperativa: dayjs(operationNow()).tz(SHIFT_TZ).format('YYYY-MM-DD'), sueldoPrevisto: settings.sueldoAutomatico ? settings.sueldosPorUsuario?.find(s => s.usuarioId === usuarioId)?.importe ?? 0 : 0, vehiculosInicio: await occupancyAt(manager, operationNow()),
+        fechaOperativa: dayjs(operationNow()).tz(SHIFT_TZ).format('YYYY-MM-DD'), sueldoPrevisto: SUELDOS.activos && settings.sueldoAutomatico ? settings.sueldosPorUsuario?.find(s => s.usuarioId === usuarioId)?.importe ?? 0 : 0, vehiculosInicio: await occupancyAt(manager, operationNow()),
         fondoInicial: dto.fondoInicial, nombre: [operator.firstName, operator.lastName].join(' ').trim() || operator.username,
         duracionPrevistaHoras: null, cashVersion: 2, estado: 'ABIERTO', fondoRecibido: dto.fondoInicial - (dto.cambioAgregado ?? 0),
         turnoAnteriorId: dto.turnoAnteriorId ?? ctx.legacyPending?.id ?? null }));
@@ -365,12 +365,14 @@ export class TurnosService {
       const conArqueo = dto.efectivoParaSiguiente !== undefined;
       const fondo = caja?.fondoObjetivo ?? 0;
       const reserva = conArqueo ? Math.min(dto.efectivoParaSiguiente!, fondo) : fondo;
-      const alcanza = salaryWithdrawal(available, reserva, turno.sueldoPrevisto);
+      // Con el sueldo apagado (sueldos.ts), un turno abierto antes con sueldo previsto no lo retira.
+      const previsto = SUELDOS.activos ? turno.sueldoPrevisto : 0;
+      const alcanza = salaryWithdrawal(available, reserva, previsto);
       // Aunque alcance, el operador puede elegir no retirarlo ahora; el efectivo queda en la caja.
       const salary = dto.sinSueldo ? 0 : alcanza;
-      if (turno.sueldoPrevisto > 0 && dto.sueldoEsperado !== salary) throw new ConflictException('Revisá el retiro de sueldo actualizado antes de confirmar.');
+      if (previsto > 0 && dto.sueldoEsperado !== salary) throw new ConflictException('Revisá el retiro de sueldo actualizado antes de confirmar.');
       turno.sueldoRetirado = salary;
-      turno.alertaSueldo = turno.sueldoPrevisto > 0 && !salary
+      turno.alertaSueldo = previsto > 0 && !salary
         ? alcanza
           ? `No se retiró el sueldo de $${turno.sueldoPrevisto}: el operador eligió no retirarlo en este cierre.`
           : conArqueo
