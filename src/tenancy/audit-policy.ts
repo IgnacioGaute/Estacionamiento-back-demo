@@ -156,6 +156,25 @@ export const AUDIT_RULES: Record<string, Record<string, AuditRule>> = {
       entidad: 'estadía',
       respuesta: ['patente', 'patenteAnterior', 'tipo', 'tipoAnterior'],
     },
+    // Un pase por día, semana o mes borrado por administración (cargado por error).
+    removeRegistrationForDay: {
+      accion: 'PASE_ELIMINADO',
+      entidad: 'estadía por día, semana o mes',
+      respuesta: ['patente', 'detalle', 'importe', 'pagado'],
+    },
+    // Un pase por día, semana o mes: la patente, el tipo (cambia el precio si no está cobrado) y
+    // desde cuándo está (adelanta el vencimiento).
+    corregirPase: {
+      accion: 'PASE_CORREGIDO',
+      entidad: 'estadía por día, semana o mes',
+      respuesta: ['patente', 'patenteAnterior', 'tipo', 'tipoAnterior', 'desde', 'desdeAnterior', 'importe', 'importeAnterior'],
+    },
+    // Cambia lo que se cobra: la estadía por hora se quita y pasa a un pase con su precio.
+    pasarAPase: {
+      accion: 'ESTADIA_PASADA_A_PASE',
+      entidad: 'estadía',
+      respuesta: ['patente', 'entrada', 'detalle', 'importe', 'importePorHora'],
+    },
     // Baja lo que se cobra: la salida con la hora en que el auto se fue, no la de ahora.
     registrarSalidaAnterior: {
       accion: 'SALIDA_CON_HORA_ANTERIOR',

@@ -43,6 +43,12 @@ export class TicketRegistrationForDay {
   @Column('date', { nullable: true })
   dateNow: string | null;
 
+  // Desde cuándo está el vehículo, si no es cuando se cargó: se olvidaron de cargarlo y se corrigió
+  // (corregirPase), o salió de una estadía por hora (pasarAPase). null = desde `createdAt`. El
+  // vencimiento se cuenta desde acá; `dateNow` sigue siendo la fecha de alta de la caja.
+  @Column('timestamptz', { nullable: true })
+  desde: Date | null;
+
   @Column('enum', { enum: TICKET_TIME_TYPE, nullable:true})
   ticketTimeType: TicketTimeType;
 

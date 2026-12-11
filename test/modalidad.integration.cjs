@@ -67,6 +67,8 @@ before(async () => {
     for (const [file, name] of [
       ['1790000001000-tenant-isolation', 'TenantIsolation1790000001000'],
       ['1790000002000-auth-version', 'AuthVersion1790000002000'],
+      ['1790000007000-audit-detalle', 'AuditDetalle1790000007000'],
+      ['1790000008000-audit-permisos', 'AuditPermisos1790000008000'],
       ['1790000004000-parking-receipts', 'ParkingReceipts1790000004000'],
       ['1790000009000-mercadopago-cuentas', 'MercadoPagoCuentas1790000009000'],
       ['1790000011000-cobros-mercadopago', 'CobrosMercadoPago1790000011000'],
@@ -100,6 +102,7 @@ before(async () => {
       ['1790000045000-qr-plan', 'QrPlan1790000045000'],
       ['1790000046000-origen-registro', 'OrigenRegistro1790000046000'],
       ['1790000061000-solo-inquilinos', 'SoloInquilinos1790000061000'],
+      ['1790000062000-inicio-pases', 'InicioPases1790000062000'],
     ]) await new (load('database/migrations/' + file, name))().up(runner);
   } finally { await runner.release(); }
   installTenantConnections(ds);
@@ -123,6 +126,8 @@ before(async () => {
       load('utils/strategies/jwt.strategy', 'JwtStrategy'),
       { provide: require('@nestjs/core').APP_GUARD, useClass: load('tenancy/tenant-access', 'TenantGuard') },
       { provide: require('@nestjs/core').APP_INTERCEPTOR, useClass: load('tenancy/tenant-access', 'TenantInterceptor') },
+      // La Actividad de la empresa, como en AppModule (después del interceptor que fija la playa).
+      { provide: require('@nestjs/core').APP_INTERCEPTOR, useClass: load('tenancy/audit-interceptor', 'AuditInterceptor') },
     ],
   }).compile();
   app = module.createNestApplication();
@@ -631,4 +636,45 @@ test('solo cocheras mensuales: exige Inquilinos y nada adentro; después no entr
   // Volver a cobrar estadías no tiene bloqueos.
   await modalidad(mensuales.id, 'CON_COBRO').expect(200);
   await http('post', '/tickets/registrations/by-plate', adminA, mensuales.id).send({ licensePlate: 'MES004', vehicleType: 'AUTO' }).expect(201);
+});
+
+test('pases: el operador corrige uno y pasa a pase una estadía por hora, con su Actividad; en la playa gratuita no', async () => {
+  const pases = await ds.getRepository(Playa).save({ nombre: 'Pases', empresaId: cobra.empresaId });
+  // Un operador tiene una sola playa: uno propio para esta.
+  const opPases = await ds.getRepository(User).save({ username: 'op-pases', email: 'op-pases@example.test', firstName: 'Pía', lastName: 'Pases', role: 'USER', empresaId: cobra.empresaId });
+  await ds.query(`INSERT INTO usuario_playas ("usuarioId","playaId","rolPlaya") VALUES ($1,$2,'OPERADOR')`, [opPases.id, pases.id]);
+  await http('post', '/tickets/vehicle-types', adminA, pases.id).send({ code: 'AUTO', name: 'Auto' }).expect(201);
+  await http('post', '/tickets/priceBrackets', adminA, pases.id).send({ vehicleType: 'AUTO', label: 'Hora', uptoMinutes: 60, price: 1000 }).expect(201);
+  await http('post', '/tickets/priceBrackets', adminA, pases.id).send({ vehicleType: 'AUTO', label: 'Extra', price: 1000, recurringUnitMinutes: 60, recurringPriceMode: 'FIXED' }).expect(201);
+  await http('post', '/tickets/ticketsPrice', adminA, pases.id).send({ vehicleType: 'AUTO', ticketTimeType: 'DIA', ticketTimePrice: 5000 }).expect(201);
+
+  const hora = (await http('post', '/tickets/registrations/by-plate', adminA, pases.id).send({ licensePlate: 'PAS001', vehicleType: 'AUTO' }).expect(201)).body;
+  await http('post', `/tickets/registrations/${hora.id}/pase`, opPases, pases.id).send({ ticketTimeType: 'DIA' }).expect(400);
+  const pasada = (await http('post', `/tickets/registrations/${hora.id}/pase`, opPases, pases.id).send({ ticketTimeType: 'DIA', days: 1 }).expect(201)).body;
+  assert.deepEqual([pasada.pase.vehiclePlateCustomer, pasada.pase.price, pasada.pase.playaId], ['PAS001', 5000, pases.id]);
+  assert.equal(await contar('ticket_registrations', pases.id), 0);
+
+  const ayer = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const corregido = (await http('patch', `/tickets/registrationForDays/${pasada.pase.id}/datos`, opPases, pases.id).send({ desde: ayer.toISOString(), licensePlate: 'PAS002' }).expect(200)).body;
+  assert.equal(corregido.patente, 'PAS002');
+  // La Actividad se escribe después de responder: se espera un momento.
+  const leerActividad = (acciones) => ds.query(`SELECT accion, detalle FROM audit_log WHERE "playaId" = $1 AND accion = ANY($2) ORDER BY fecha`, [pases.id, acciones]);
+  const esperarActividad = async (acciones, n) => {
+    for (let i = 0; i < 50; i++) { const filas = await leerActividad(acciones); if (filas.length >= n) return filas; await new Promise((r) => setTimeout(r, 20)); }
+    return leerActividad(acciones);
+  };
+  const actividad = await esperarActividad(['ESTADIA_PASADA_A_PASE', 'PASE_CORREGIDO'], 2);
+  assert.deepEqual(actividad.map((a) => a.accion), ['ESTADIA_PASADA_A_PASE', 'PASE_CORREGIDO']);
+  assert.deepEqual([actividad[0].detalle.patente, actividad[0].detalle.importe], ['PAS001', 5000]);
+  assert.deepEqual([actividad[1].detalle.patenteAnterior, actividad[1].detalle.patente], ['PAS001', 'PAS002']);
+  // Otra empresa no lo ve.
+  await http('patch', `/tickets/registrationForDays/${pasada.pase.id}/datos`, adminB, otraEmpresa.id).send({ licensePlate: 'XXX999' }).expect(404);
+  // Borrar un pase es de administración y queda en la Actividad.
+  await http('delete', `/tickets/registrationForDays/${pasada.pase.id}`, opPases, pases.id).expect(403);
+  await http('delete', `/tickets/registrationForDays/${pasada.pase.id}`, adminA, pases.id).expect(200);
+  assert.equal((await esperarActividad(['PASE_ELIMINADO'], 1)).length, 1);
+
+  // En la playa gratuita no hay pases: ni corregir ni pasar a pase.
+  const gratuita = (await http('post', '/tickets/registrations/by-plate', operador, gratis.id).send({ licensePlate: 'PAS003', vehicleType: 'AUTO' }).expect(201)).body;
+  assert.equal((await http('post', `/tickets/registrations/${gratuita.id}/pase`, operador, gratis.id).send({ ticketTimeType: 'DIA', days: 1 }).expect(403)).body.code, 'MODALIDAD_GRATUITA');
 });

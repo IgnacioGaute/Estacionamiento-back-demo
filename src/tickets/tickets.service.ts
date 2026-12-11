@@ -35,6 +35,8 @@ import { CreateTicketPriceBracketDto } from './dto/create-ticket-price-bracket.d
 import { UpdateTicketPriceBracketDto } from './dto/update-ticket-price-bracket.dto';
 import { AdvancePaymentTicketRegistrationDto } from './dto/advance-payment-ticket-registration.dto';
 import { CorregirDatosEstadiaDto } from './dto/corregir-datos-estadia.dto';
+import { CorregirPaseDto, PasarAPaseDto } from './dto/corregir-pase.dto';
+import { inicioPase, PaseElegido } from './utils/pase';
 import { TicketScheduleSettings } from './entities/ticket-schedule-settings.entity';
 import { UpdateTicketScheduleDto } from './dto/update-ticket-schedule.dto';
 import { MovimientosService } from 'src/movimientos/movimientos.service';
@@ -568,38 +570,13 @@ async createRegistrationForDay(createTicketRegistrationForDayDto: CreateTicketRe
     if (operationContext.getStore()) Object.assign(ticket, { id: operationContext.getStore()!.resourceId, createdAt: operationNow() });
     ticket.entryOperatorName = userId ? await this.operatorName(userId, manager) : null;
 
-    let time = '';
-    if (ticketTimeType === 'DIA') {
-      time = `${days} día/s`;
-    } else if (ticketTimeType === 'SEMANA') {
-      time = `${weeks} semana/s`;
-    } else if (ticketTimeType === 'MES') {
-      time = `${months} mes/es`;
-    } else if (ticketTimeType === 'SEMANA_Y_DIA') {
-      time = `${weeks} semana/s y ${days} día/s`;
-    } else if (ticketTimeType === 'MES_Y_DIA') {
-      time = `${months} mes/es y ${days} día/s`;
-    }
-
-    ticket.description = `Tipo: ${vehicleType}, ${this.ticketTimeTypeLabel[ticketTimeType]}, Tiempo: ${time}`;
+    ticket.description = this.descripcionPase({ ticketTimeType, vehicleType, days, weeks, months });
 
     const argentinaTime = dayjs(operationNow()).tz('America/Argentina/Buenos_Aires').startOf('day');
     const now = argentinaTime.format('YYYY-MM-DD');
     ticket.dateNow = now;
 
-    if (ticketTimeType === 'DIA' || ticketTimeType === 'SEMANA' || ticketTimeType === 'MES') {
-      const ticketPrice = await this.getTicketTimePriceOrThrow(ticketTimeType, vehicleType);
-      const qty = ticketTimeType === 'DIA' ? days : ticketTimeType === 'MES' ? months : weeks;
-      ticket.price = ticketPrice.ticketTimePrice * qty;
-    } else if (ticketTimeType === 'SEMANA_Y_DIA') {
-      const semanaPrice = await this.getTicketTimePriceOrThrow('SEMANA', vehicleType);
-      const diaPrice = await this.getTicketTimePriceOrThrow('DIA', vehicleType);
-      ticket.price = semanaPrice.ticketTimePrice * (weeks ?? 0) + diaPrice.ticketTimePrice * (days ?? 0);
-    } else if (ticketTimeType === 'MES_Y_DIA') {
-      const mesPrice = await this.getTicketTimePriceOrThrow('MES', vehicleType);
-      const diaPrice = await this.getTicketTimePriceOrThrow('DIA', vehicleType);
-      ticket.price = mesPrice.ticketTimePrice * (months ?? 0) + diaPrice.ticketTimePrice * (days ?? 0);
-    }
+    ticket.price = await this.precioPase({ ticketTimeType, vehicleType, days, weeks, months });
 
     // La caja solo se toca si el abono se cobra en el momento: si queda pendiente de pago, el
     // registro existe pero no suma nada a la planilla del día hasta que se marque pagado.
@@ -623,6 +600,157 @@ async createRegistrationForDay(createTicketRegistrationForDayDto: CreateTicketRe
     throw error;
   }
   });
+}
+
+// La descripción y el precio de un pase, con las tarifas vigentes de día, semana y mes: los usan el
+// alta, la corrección del tipo de vehículo y el pase que sale de una estadía por hora.
+private descripcionPase(p: PaseElegido) {
+  const t = p.ticketTimeType;
+  const time = t === 'DIA' ? `${p.days} día/s`
+    : t === 'SEMANA' ? `${p.weeks} semana/s`
+    : t === 'MES' ? `${p.months} mes/es`
+    : t === 'SEMANA_Y_DIA' ? `${p.weeks} semana/s y ${p.days} día/s`
+    : t === 'MES_Y_DIA' ? `${p.months} mes/es y ${p.days} día/s` : '';
+  return `Tipo: ${p.vehicleType}, ${this.ticketTimeTypeLabel[t]}, Tiempo: ${time}`;
+}
+
+private async precioPase(p: PaseElegido) {
+  const { ticketTimeType: t, vehicleType, days, weeks, months } = p;
+  if (t === 'DIA' || t === 'SEMANA' || t === 'MES') {
+    const ticketPrice = await this.getTicketTimePriceOrThrow(t, vehicleType);
+    const qty = t === 'DIA' ? days : t === 'MES' ? months : weeks;
+    return ticketPrice.ticketTimePrice * (qty ?? 0);
+  }
+  const base = await this.getTicketTimePriceOrThrow(t === 'SEMANA_Y_DIA' ? 'SEMANA' : 'MES', vehicleType);
+  const dia = await this.getTicketTimePriceOrThrow('DIA', vehicleType);
+  return base.ticketTimePrice * ((t === 'SEMANA_Y_DIA' ? weeks : months) ?? 0) + dia.ticketTimePrice * (days ?? 0);
+}
+
+/**
+ * Corrige un pase por día, semana o mes que todavía no salió, como «Corregir» y «¿Entró antes?» en
+ * una estadía por hora: la patente, el tipo de vehículo y desde cuándo está.
+ *
+ * - El tipo de vehículo cambia el precio (tarifa vigente de ese tipo): solo mientras no está
+ *   cobrado. Pagado, el precio ya entró a la caja; se corrige con Corregir registro.
+ * - «Desde» es el momento real en que entró (se olvidaron de cargarlo y lo cargaron después). Solo
+ *   hacia atrás de cuando se cargó, hasta 7 días: el vencimiento se adelanta, nunca se estira
+ *   más allá de lo que se cobró. No cambia `dateNow`, que es la fecha de alta que usan la planilla
+ *   de caja y los resúmenes.
+ * - No con un QR o alias esperando el pago: el importe pedido dejaría de coincidir.
+ * Queda en la Actividad con lo que tenía y lo nuevo (AUDIT_RULES).
+ */
+async corregirPase(id: string, dto: CorregirPaseDto) {
+  const TZ = 'America/Argentina/Buenos_Aires';
+  return operationTransaction(this.dataSource, async manager => {
+    const repo = manager.getRepository(TicketRegistrationForDay);
+    const pase = await repo.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
+    if (!pase) throw new NotFoundException('Estadía no encontrada.');
+    if (pase.retired) throw new BadRequestException({ code: 'PASE_RETIRADO', message: 'Esta estadía ya tiene la salida registrada.' });
+    const [pendiente] = await manager.query(`SELECT EXISTS (
+      SELECT 1 FROM cobros_mercadopago WHERE "registrationId"=$1 AND tipo='ABONO' AND estado='PENDIENTE'
+      UNION ALL SELECT 1 FROM cobros_transferencia WHERE "registrationId"=$1 AND tipo='ABONO' AND estado IN ('ESPERANDO','REVISION')
+    ) AS present`, [id]);
+    if (pendiente.present) throw new ConflictException('Cancelá el cobro pendiente antes de corregir la estadía.');
+    const antes = { patente: pase.vehiclePlateCustomer, tipo: pase.vehicleType, desde: inicioPase(pase), importe: pase.price };
+
+    if (dto.licensePlate !== undefined) {
+      const patente = dto.licensePlate.trim().toUpperCase();
+      if (!normalizePlate(patente)) throw new BadRequestException('La patente debe contener letras o números.');
+      pase.vehiclePlateCustomer = patente;
+    }
+    if (dto.vehicleType && dto.vehicleType !== pase.vehicleType) {
+      if (pase.paid) throw new BadRequestException({ code: 'PASE_PAGADO', message: 'La estadía ya está cobrada: el tipo de vehículo cambia el precio. Corregilo con «Corregir registro».' });
+      await this.assertVehicleType(dto.vehicleType, manager);
+      const elegido = { ticketTimeType: pase.ticketTimeType, vehicleType: dto.vehicleType, days: pase.days, weeks: pase.weeks, months: pase.months };
+      pase.price = await this.precioPase(elegido);
+      pase.description = this.descripcionPase(elegido);
+      pase.vehicleType = dto.vehicleType;
+    }
+    if (dto.desde !== undefined) {
+      const nueva = dayjs(dto.desde).tz(TZ).second(0).millisecond(0);
+      if (!nueva.isValid()) throw new BadRequestException('Indicá desde cuándo está.');
+      const cargada = dayjs(pase.createdAt);
+      if (nueva.isAfter(cargada)) throw new BadRequestException({ code: 'DESDE_POSTERIOR', message: 'Tiene que ser antes de que se cargara la estadía.' });
+      if (dayjs(operationNow()).diff(nueva, 'day', true) > 7) throw new BadRequestException({ code: 'DESDE_MUY_ANTERIOR', message: 'No se puede poner un inicio de hace más de 7 días.' });
+      pase.desde = nueva.toDate();
+    }
+    const guardado = await repo.save(pase);
+    const fecha = (d: Date) => dayjs(d).tz(TZ).format('DD/MM HH:mm');
+    return {
+      pase: guardado,
+      // Para la Actividad (AuditInterceptor copia estos de la respuesta).
+      patente: guardado.vehiclePlateCustomer,
+      patenteAnterior: antes.patente,
+      tipo: guardado.vehicleType,
+      tipoAnterior: antes.tipo,
+      desde: fecha(inicioPase(guardado)),
+      desdeAnterior: fecha(antes.desde),
+      importe: guardado.price,
+      importeAnterior: antes.importe,
+    };
+  });
+}
+
+/**
+ * Una estadía por hora que era por día, semana o mes: se cargó como «Por hora» y el cliente
+ * contrató una estadía de 24 horas (o más). Pasa a un pase sin cobrar con la misma patente, tipo y
+ * cliente, que empieza cuando entró el vehículo (`desde`), y la estadía por hora se quita como en
+ * eliminarEstadiaPorError: solo abierta, sin cobros ni anticipos y sin un QR o alias esperando.
+ * Todo en una transacción. Lo puede hacer el operador (como «Se fue antes», cambia lo que se
+ * cobra): queda en la Actividad con lo que hubiera cobrado por hora y el precio del pase.
+ */
+async pasarAPase(id: string, dto: PasarAPaseDto, userId: string) {
+  const TZ = 'America/Argentina/Buenos_Aires';
+  const result = await operationTransaction(this.dataSource, async manager => {
+    const repo = manager.getRepository(TicketRegistration);
+    const registration = await repo.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
+    if (!registration) throw new NotFoundException('Registro no encontrado.');
+    if (registration.departureTime) throw estadiaCerrada();
+    if (esGratuita(registration.modalidad)) throw estadiaGratuita();
+    const conTicket = await repo.findOne({ where: { id }, relations: ['ticket'] });
+    if (conTicket?.ticket || registration.entryMode === 'BARCODE' || !registration.licensePlateOriginal)
+      throw new BadRequestException({ code: 'PASE_SIN_PATENTE', message: 'Para pasarla a día, semana o mes la estadía tiene que tener patente.' });
+    if (!registration.entryDay || !registration.entryTime) throw new BadRequestException('La estadía no tiene hora de entrada.');
+    const vehicleType = registration.vehicleType;
+    if (!vehicleType) throw new BadRequestException('La estadía no tiene tipo de vehículo.');
+    const elegido: PaseElegido = { ticketTimeType: dto.ticketTimeType, vehicleType, days: dto.days, weeks: dto.weeks, months: dto.months };
+    const porHora = (await this.priceRegistration(registration, manager)).price;
+    const anterior = await this.quitarEstadiaAbierta(manager, registration);
+
+    const paseRepo = manager.getRepository(TicketRegistrationForDay);
+    const pase = paseRepo.create({
+      ticketTimeType: dto.ticketTimeType,
+      days: dto.days, weeks: dto.weeks, months: dto.months,
+      vehicleType,
+      vehiclePlateCustomer: registration.licensePlateOriginal,
+      firstNameCustomer: registration.firstNameCustomer ?? undefined,
+      lastNameCustomer: registration.lastNameCustomer ?? undefined,
+      paid: false,
+      retired: false,
+      description: this.descripcionPase(elegido),
+      price: await this.precioPase(elegido),
+      dateNow: dayjs(operationNow()).tz(TZ).format('YYYY-MM-DD'),
+      desde: dayjs.tz(`${registration.entryDay} ${registration.entryTime}`, 'YYYY-MM-DD HH:mm:ss', TZ).toDate(),
+      entryOperatorName: registration.entryOperatorName ?? await this.operatorName(userId, manager),
+    });
+    if (operationContext.getStore()) Object.assign(pase, { id: operationContext.getStore()!.resourceId, createdAt: operationNow() });
+    // Como el alta de un pase sin cobrar: queda en la planilla del día, sin plata.
+    const boxList = await this.boxListsService.applyTicketPayment(pase.dateNow!, 0, manager, undefined, userId);
+    pase.boxList = { id: boxList.id } as BoxList;
+    const guardado = await paseRepo.save(pase);
+    return {
+      pase: guardado,
+      // Para la Actividad (AuditInterceptor copia estos de la respuesta).
+      patente: guardado.vehiclePlateCustomer,
+      entrada: anterior.entrada,
+      detalle: guardado.description,
+      importe: guardado.price,
+      importePorHora: porHora,
+    };
+  });
+  // Las pantallas sacan la estadía por hora de la lista de vehículos adentro.
+  this.ticketGateway.emitNewRegistration({ id, eliminada: true });
+  return result;
 }
 
 /**
@@ -770,7 +898,8 @@ async updateTicketStatus(id: string, dto: Omit<UpdateTicketStatusDto, 'paymentMe
       }
       if (ticket.paid && !this.esEfectivoDeAbono(ticket.paymentMetodo)) await reverseDigital(manager, ticket.price, ticket.paymentMetodo, 'Abono ' + id, 'Eliminación abono ' + id);
       await repo.remove(ticket);
-      return { message: 'Abono eliminado.' };
+      // Para la Actividad (AuditInterceptor copia estos de la respuesta).
+      return { message: 'Abono eliminado.', patente: ticket.vehiclePlateCustomer || null, detalle: ticket.description, importe: ticket.price, pagado: !!ticket.paid };
     });
   }
 
@@ -1867,9 +1996,20 @@ async removePriceBracket(id: string) {
    */
   async eliminarEstadiaPorError(id: string) {
     const eliminada = await operationTransaction(this.dataSource, async manager => {
-      const repository = manager.getRepository(TicketRegistration);
-      const registration = await repository.findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
+      const registration = await manager.getRepository(TicketRegistration).findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
       if (!registration) throw new NotFoundException('Registro no encontrado.');
+      return this.quitarEstadiaAbierta(manager, registration);
+    });
+    // Las pantallas la sacan de la lista de vehículos adentro.
+    this.ticketGateway.emitNewRegistration({ id, eliminada: true });
+    return eliminada;
+  }
+
+  // Quita una estadía abierta y sin plata (eliminarEstadiaPorError, pasarAPase), con la fila ya
+  // bloqueada por quien llama.
+  private async quitarEstadiaAbierta(manager: EntityManager, registration: TicketRegistration) {
+      const id = registration.id;
+      const repository = manager.getRepository(TicketRegistration);
       if (registration.departureTime)
         throw new BadRequestException({ code: 'ESTADIA_CERRADA', message: 'Esta estadía ya tiene la salida registrada: no se puede eliminar.' });
       const cobros = await manager.getRepository(Movimiento).count({ where: { ticketRegistration: { id } } });
@@ -1911,10 +2051,6 @@ async removePriceBracket(id: string) {
         patente: registration.licensePlateOriginal || conTicket?.ticket?.codeBar || registration.lastNameCustomer || null,
         entrada: [registration.entryDay, registration.entryTime?.slice(0, 5)].filter(Boolean).join(' ') || null,
       };
-    });
-    // Las pantallas la sacan de la lista de vehículos adentro.
-    this.ticketGateway.emitNewRegistration({ id, eliminada: true });
-    return eliminada;
   }
 
   /** Lo que costaba una estadía a una hora dada, con sus tarifas guardadas (corrección de vehículo equivocado). */

@@ -6,6 +6,7 @@ import { DiscountRegistrationDto } from './dto/discount-registration.dto';
 import { PagoParcialDto } from './dto/pago-parcial.dto';
 import { CorregirEntradaDto } from './dto/corregir-entrada.dto';
 import { CorregirDatosEstadiaDto } from './dto/corregir-datos-estadia.dto';
+import { CorregirPaseDto, PasarAPaseDto } from './dto/corregir-pase.dto';
 import { CloseRegistrationDto } from './dto/close-registration.dto';
 import { SalidaAnteriorDto } from './dto/salida-anterior.dto';
 import { OrigenSalidaDto } from './dto/origen-salida.dto';
@@ -130,6 +131,12 @@ export class TicketsController {
     }
     await exigirTurnoParaSalida(this.ds);
     return this.ticketsService.updateTicketStatus(id, dto, req.user.userId);
+  }
+
+  // La patente, el tipo de vehículo o desde cuándo está un pase que sigue adentro (ver corregirPase).
+  @Patch('registrationForDays/:id/datos')
+  corregirPase(@Param('id', ParseUUIDPipe) id: string, @Body() dto: CorregirPaseDto) {
+    return this.ticketsService.corregirPase(id, dto);
   }
 
   @Patch(':id')
@@ -319,6 +326,13 @@ export class TicketsController {
   corregirDatos(@Req() req: AuthenticatedRequest, @Param('id') id: string, @Body() dto: CorregirDatosEstadiaDto) {
     if (!req.user?.userId) throw new UnauthorizedException('Esta acción requiere un usuario autenticado.');
     return this.ticketsService.corregirDatosEstadia(id, dto, req.user.userId);
+  }
+
+  // Una estadía por hora que era por día, semana o mes (ver pasarAPase).
+  @Post('registrations/:id/pase')
+  pasarAPase(@Req() req: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string, @Body() dto: PasarAPaseDto) {
+    if (!req.user?.userId) throw new UnauthorizedException('Esta acción requiere un usuario autenticado.');
+    return this.ticketsService.pasarAPase(id, dto, req.user.userId);
   }
 
   @Patch('registrations/:id/close')

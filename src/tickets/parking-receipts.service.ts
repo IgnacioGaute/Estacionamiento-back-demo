@@ -67,8 +67,9 @@ export class ParkingReceiptsService {
         registrationId + kind,
       ]);
       let receipt = await repository.findOneBy(where);
+      // Un pase cuenta desde que entró el vehículo (corregido o pasado de una estadía por hora).
       const entry = dayRegistration
-        ? dayjs(dayRegistration.createdAt).tz('America/Argentina/Buenos_Aires')
+        ? dayjs(dayRegistration.desde ?? dayRegistration.createdAt).tz('America/Argentina/Buenos_Aires')
         : null;
       const departure = dayRegistration?.retiredAt
         ? dayjs(dayRegistration.retiredAt).tz('America/Argentina/Buenos_Aires')
@@ -93,6 +94,7 @@ export class ParkingReceiptsService {
                 registration?.vehicleType || dayRegistration?.vehicleType || '',
               entryDay:
                 registration?.entryDay ??
+                (dayRegistration?.desde ? entry?.format('YYYY-MM-DD') : null) ??
                 dayRegistration?.dateNow ??
                 entry?.format('YYYY-MM-DD') ??
                 null,

@@ -28,6 +28,9 @@ export const OPERATOR_ENDPOINTS: Record<string, readonly string[]> = {
     'corregirEntrada',
     // La patente o el tipo cargados mal, también desde el cobro (ver corregirDatosEstadia).
     'corregirDatos',
+    // Lo mismo en un pase por día, semana o mes, y una estadía por hora que era un pase.
+    'corregirPase',
+    'pasarAPase',
     'discountRegistration',
     // La parte en efectivo de un pago híbrido con QR o alias (ver cobrarParteEnEfectivo).
     'pagoParcial',
@@ -209,6 +212,8 @@ export const FREE_MODE_BLOCKED: Record<string, readonly string[]> = {
     'retireRegistrationsForDay',
     'updateTicketStatus',
     'removeRegistrationForDay',
+    'corregirPase',
+    'pasarAPase',
     // Una playa gratuita no entrega comprobantes de entrada ni de salida.
     'issueParkingReceipt',
   ],
@@ -275,6 +280,8 @@ export const SIN_TICKETS_BLOCKED: Record<string, readonly string[]> = {
     'previewPlannedPrice',
     'remove',
     'removeRegistrationForDay',
+    'corregirPase',
+    'pasarAPase',
     'createTicketPrice',
     'updateTicketPrice',
     'removeTicketPrice',
