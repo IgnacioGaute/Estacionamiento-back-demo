@@ -1114,9 +1114,11 @@ test('pase: corrige patente, tipo (solo sin cobrar) y desde cuándo está, sin m
     assert.equal(dayjs(guardado.desde).valueOf(), ayer.second(0).millisecond(0).valueOf());
     assert.equal(guardado.dateNow, pase.dateNow, 'la fecha de alta de la caja no cambia');
     assert.match(guardado.description, /CAMIONETA/);
-    // Solo hacia atrás de cuando se cargó, y no más de 7 días.
+    // Solo hacia atrás de cuando se cargó, y no más de 90 días: otro mes sí.
     await assert.rejects(tickets.corregirPase(pase.id, { desde: dayjs().add(1, 'minute').toISOString() }), codigo('DESDE_POSTERIOR'));
-    await assert.rejects(tickets.corregirPase(pase.id, { desde: dayjs().subtract(8, 'day').toISOString() }), codigo('DESDE_MUY_ANTERIOR'));
+    await assert.rejects(tickets.corregirPase(pase.id, { desde: dayjs().subtract(91, 'day').toISOString() }), codigo('DESDE_MUY_ANTERIOR'));
+    const otroMes = dayjs().tz(TZ_AR).subtract(40, 'day').hour(9).minute(30);
+    assert.equal((await tickets.corregirPase(pase.id, { desde: otroMes.toISOString() })).desde, otroMes.format('DD/MM HH:mm'));
     // Cobrado, el tipo ya no se cambia (cambiaría el precio); la patente sí.
     await tickets.updateTicketStatus(pase.id, { paid: true, paymentMetodo: 'CASH' }, user.id);
     await assert.rejects(tickets.corregirPase(pase.id, { vehicleType: 'AUTO' }), codigo('PASE_PAGADO'));
@@ -1132,6 +1134,7 @@ test('estadía por hora que era por día: pasa a un pase desde la entrada y la e
   const existente = await ds.getRepository(TicketPrice).findOneBy({ ticketTimeType: 'DIA', vehicleType: 'AUTO' });
   const tarifa = existente ?? await ds.getRepository(TicketPrice).save({ ticketTimeType: 'DIA', vehicleType: 'AUTO', ticketTimePrice: 2000 });
   const precioDia = tarifa.ticketTimePrice;
+  let semana = null;
   try {
     const r = await age(await tickets.createRegistrationByPlate({ vehicleType: 'AUTO', licensePlate: 'HORA' + (++counter) }), 20 * 60);
     const entrada = await ds.getRepository(Registration).findOneBy({ id: r.id });
@@ -1148,15 +1151,21 @@ test('estadía por hora que era por día: pasa a un pase desde la entrada y la e
     const sinTarifa = await openPlate();
     await assert.rejects(tickets.pasarAPase(sinTarifa.id, { ticketTimeType: 'SEMANA', weeks: 1 }, user.id), codigo('TICKET_PRICE_NOT_FOUND'));
     assert.equal(await ds.getRepository(Registration).countBy({ id: sinTarifa.id }), 1);
+    // Semanas con días sueltos, como en el alta de un pase: semana + días × tarifa por día.
+    semana = await ds.getRepository(TicketPrice).save({ ticketTimeType: 'SEMANA', vehicleType: 'AUTO', ticketTimePrice: 9000 });
+    const conDias = await tickets.pasarAPase(sinTarifa.id, { ticketTimeType: 'SEMANA_Y_DIA', weeks: 1, days: 2 }, user.id);
+    assert.equal(conDias.importe, 9000 + 2 * precioDia);
+    assert.match(conDias.detalle, /1 semana\/s y 2 día\/s/);
+    assert.deepEqual([conDias.pase.weeks, conDias.pase.days], [1, 2]);
     // Con cobros no: se registra la salida y se corrige con un ajuste.
     const conAnticipo = await openPlate();
     await ds.query(`UPDATE ticket_registrations SET "advancePaidAmount" = 500 WHERE id = $1`, [conAnticipo.id]);
     await assert.rejects(tickets.pasarAPase(conAnticipo.id, { ticketTimeType: 'DIA', days: 1 }, user.id), codigo('ESTADIA_CON_COBROS'));
     assert.equal(await ds.getRepository(RegistrationDay).countBy({ vehiclePlateCustomer: conAnticipo.licensePlateOriginal }), 0);
     await ds.query(`UPDATE ticket_registrations SET "advancePaidAmount" = 0 WHERE id = $1`, [conAnticipo.id]);
-    await tickets.eliminarEstadiaPorError(sinTarifa.id);
     await tickets.eliminarEstadiaPorError(conAnticipo.id);
   } finally {
     if (!existente) await ds.getRepository(TicketPrice).delete({ id: tarifa.id });
+    if (semana) await ds.getRepository(TicketPrice).delete({ id: semana.id });
   }
 });

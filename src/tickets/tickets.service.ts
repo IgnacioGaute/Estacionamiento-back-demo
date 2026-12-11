@@ -36,7 +36,7 @@ import { UpdateTicketPriceBracketDto } from './dto/update-ticket-price-bracket.d
 import { AdvancePaymentTicketRegistrationDto } from './dto/advance-payment-ticket-registration.dto';
 import { CorregirDatosEstadiaDto } from './dto/corregir-datos-estadia.dto';
 import { CorregirPaseDto, PasarAPaseDto } from './dto/corregir-pase.dto';
-import { inicioPase, PaseElegido } from './utils/pase';
+import { DESDE_MAX_DIAS, inicioPase, PaseElegido } from './utils/pase';
 import { TicketScheduleSettings } from './entities/ticket-schedule-settings.entity';
 import { UpdateTicketScheduleDto } from './dto/update-ticket-schedule.dto';
 import { MovimientosService } from 'src/movimientos/movimientos.service';
@@ -671,7 +671,7 @@ async corregirPase(id: string, dto: CorregirPaseDto) {
       if (!nueva.isValid()) throw new BadRequestException('Indicá desde cuándo está.');
       const cargada = dayjs(pase.createdAt);
       if (nueva.isAfter(cargada)) throw new BadRequestException({ code: 'DESDE_POSTERIOR', message: 'Tiene que ser antes de que se cargara la estadía.' });
-      if (dayjs(operationNow()).diff(nueva, 'day', true) > 7) throw new BadRequestException({ code: 'DESDE_MUY_ANTERIOR', message: 'No se puede poner un inicio de hace más de 7 días.' });
+      if (dayjs(operationNow()).diff(nueva, 'day', true) > DESDE_MAX_DIAS) throw new BadRequestException({ code: 'DESDE_MUY_ANTERIOR', message: `No se puede poner un inicio de hace más de ${DESDE_MAX_DIAS} días.` });
       pase.desde = nueva.toDate();
     }
     const guardado = await repo.save(pase);
