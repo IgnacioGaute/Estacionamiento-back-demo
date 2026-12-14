@@ -36,7 +36,7 @@ export interface VerificacionParaCorreccion {
 export type Actor = { usuarioId: string; rol?: string | null };
 // `sinContar`: la caja de la operación se cerró sola a las 00:00, sin arqueo; se cuenta al abrirla.
 type Permiso = { directo: boolean; revision: string | null; turnoId: string | null; imputadaTurnoId: string | null; posteriorAlCierre: boolean; sinContar?: boolean };
-type Datos = Pick<CorreccionDto, 'tipo' | 'registrationId' | 'paseId' | 'motivo' | 'detalle' | 'patente' | 'movimientoId' | 'metodo' | 'importe' | 'operacionId' | 'efectivoRecibido' | 'destinoRegistrationId'>;
+type Datos = Pick<CorreccionDto, 'tipo' | 'registrationId' | 'paseId' | 'motivo' | 'detalle' | 'patente' | 'movimientoId' | 'metodo' | 'importe' | 'operacionId' | 'efectivoRecibido' | 'destinoRegistrationId' | 'alcance'>;
 type Plan = {
   registrationId: string | null; paseId: string | null; movimientoId: string | null; destinoRegistrationId: string | null;
   identificacion: string; permiso: Permiso;
@@ -131,6 +131,22 @@ export class CorreccionesService {
     return !!f?.movido;
   }
 
+  // Un cobro que una eliminación ya descontó: sus ajustes lo nombran en `referencia`
+  // («Elimina SALDO <id>»). No se vuelve a corregir ni a descontar.
+  private async eliminadoElCobro(m: EntityManager, mov: Pick<Movimiento, 'id' | 'tipo'>) {
+    const [f] = await m.query(`SELECT EXISTS(SELECT 1 FROM movimientos a JOIN correcciones c ON c.id = a."correccionId"
+      WHERE c.tipo = 'ELIMINAR' AND c.estado = 'APLICADA' AND a.referencia = $1) AS hay`, [`Elimina ${mov.tipo} ${mov.id}`]);
+    return !!f?.hay;
+  }
+
+  // La estadía entera se eliminó (ELIMINAR con alcance TODO): queda en el historial con lo cobrado
+  // descontado y ya no se corrige.
+  private async estadiaEliminada(m: EntityManager, registrationId: string) {
+    const [f] = await m.query(`SELECT EXISTS(SELECT 1 FROM correcciones WHERE "registrationId" = $1 AND tipo = 'ELIMINAR'
+      AND estado = 'APLICADA' AND despues->>'alcance' = 'TODO') AS hay`, [registrationId]);
+    return !!f?.hay;
+  }
+
   private async corregidoDelCobro(m: EntityManager, movimientoId: string) {
     const [f] = await m.query(`SELECT COALESCE(SUM((despues->>'importe')::int), 0) AS total FROM correcciones
       WHERE "movimientoId" = $1 AND tipo = 'MEDIO_PAGO' AND estado = 'APLICADA'`, [movimientoId]);
@@ -205,6 +221,8 @@ export class CorreccionesService {
       throw new BadRequestException({ code: 'COBRO_NO_CORREGIBLE', message: 'Solo se corrigen cobros (anticipos y cobros de la salida), no los ajustes.' });
     if (await this.movidoPorVehiculo(m, mov, registrationId))
       throw new BadRequestException({ code: 'COBRO_MOVIDO', message: 'Ese cobro pasó a la estadía que de verdad salió: corregilo ahí.' });
+    if (await this.eliminadoElCobro(m, mov))
+      throw new BadRequestException({ code: 'COBRO_ELIMINADO', message: 'Ese cobro se descontó al eliminar la salida: ya no se corrige.' });
     return mov;
   }
 
@@ -230,6 +248,9 @@ export class CorreccionesService {
         return { ...vacio, registrationId: null, paseId: p.id, identificacion: ident, permiso, antes, despues: { ...nuevo },
           lineas: this.lineasRecibido(ident, p.price, antes, nuevo), revision: permiso.revision };
       }
+      // Un pase se elimina con su propio borrado (removeRegistrationForDay), que también descuenta
+      // su cobro de la caja.
+      if (d.tipo === 'ELIMINAR') throw new BadRequestException({ code: 'ELIMINAR_PASE', message: 'Una estadía por día, semana o mes se elimina desde su detalle.' });
       if (d.tipo !== 'OTRO') throw new BadRequestException({ code: 'CORRECCION_NO_DISPONIBLE', message: 'En una estadía por día, semana o mes se corrige lo que entregó el cliente; lo demás, con «Otro error».' });
       return this.planOtro(d, { ...vacio, registrationId: null, paseId: p.id, identificacion: ident, permiso });
     }
@@ -238,6 +259,8 @@ export class CorreccionesService {
     const r = await this.estadiaBloqueada(m, d.registrationId);
     const ident = identificacionDe(r);
     const base = { ...vacio, registrationId: r.id, paseId: null, identificacion: ident };
+    if (await this.estadiaEliminada(m, r.id))
+      throw new ConflictException({ code: 'ESTADIA_ELIMINADA', message: 'Esa estadía se eliminó: ya no se corrige.' });
 
     switch (d.tipo) {
       case 'MEDIO_PAGO': {
@@ -317,6 +340,8 @@ export class CorreccionesService {
       }
       case 'VEHICULO':
         return this.planVehiculo(m, r, d, actor, base);
+      case 'ELIMINAR':
+        return this.planEliminar(m, r, d, actor, base);
       case 'OTRO': {
         const op = r.departureTime ? await this.opDeSalida(m, r) : { turnoId: null, usuarioId: null, fecha: null };
         return this.planOtro(d, { ...base, permiso: await this.permiso(m, op, actor) });
@@ -404,6 +429,105 @@ export class CorreccionesService {
         await tx.getRepository(TicketRegistration).update(a.id, { departureDay: null, departureTime: null, exitTurnoId: null, exitOperatorName: null,
           origenSalida: null, price: 0, pricingBreakdown: null, priceBracketLabel: null, appliedPricingDayType: null, exceededExpectedStay: false } as never);
         await this.tickets.cerrarPorCorreccion(tx, b.id, { precio: precioB!, cobrado: precioB! }, actor.usuarioId, salida, { turnoId: a.exitTurnoId, operador: a.exitOperatorName });
+      } };
+  }
+
+  // Eliminar una salida que no tenía que estar (solo administración):
+  // - SALIDA: se registró la salida de un vehículo que sigue en la playa. Vuelve a figurar adentro
+  //   (como A en «vehículo equivocado») y lo cobrado al salir se descuenta; sus anticipos y cobros
+  //   parciales siguen siendo de la estadía.
+  // - TODO: la estadía entera no existió. Lo cobrado (anticipos incluidos) se descuenta y queda en el
+  //   historial en $0, como eliminada: la plata no se borra del libro, se compensa con ajustes. Una
+  //   estadía sin movimientos ni correcciones no pasa por acá: se borra del todo (eliminarEstadia).
+  // Cada ajuste nombra el cobro que descuenta (`referencia` «Elimina SALDO <id>»): así el historial
+  // muestra la salida en $0 y el cobro no se corrige dos veces. Si algo no se puede resolver de forma
+  // segura se rechaza con el motivo, sin dejar nada pendiente: quien elimina ya es administración.
+  private async planEliminar(m: EntityManager, r: TicketRegistration, d: Datos, actor: Actor, base: Omit<Plan, 'permiso' | 'antes' | 'despues' | 'lineas'>): Promise<Plan> {
+    if (!esAdministracion(actor.rol)) throw new ForbiddenException({ code: 'SOLO_ADMINISTRACION', message: 'Eliminar un registro lo hace administración.' });
+    const salida = salidaDe(r);
+    if (!salida) throw new BadRequestException({ code: 'SIN_SALIDA', message: 'La estadía sigue adentro: se elimina sin corrección, desde «Eliminar».' });
+    const alcance = d.alcance;
+    if (alcance !== 'SALIDA' && alcance !== 'TODO') throw new BadRequestException({ code: 'ALCANCE_REQUERIDO', message: 'Elegí si se elimina solo la salida o también la entrada.' });
+    const ident = identificacionDe(r);
+    const movs = await m.getRepository(Movimiento).find({ where: { ticketRegistration: { id: r.id } }, relations: ['turno'], order: { sequence: 'ASC' } });
+    if (alcance === 'TODO' && !movs.length && !await m.getRepository(Correccion).exists({ where: [{ registrationId: r.id }, { destinoRegistrationId: r.id }] }))
+      throw new BadRequestException({ code: 'SIN_COBROS', message: 'No tuvo cobros: se elimina del todo, sin corrección.' });
+    const bloqueos: string[] = [];
+    if (Number(r.legacyCollectedOffset ?? 0) > 0 || (!r.pricingSnapshot && Number(r.advancePaidAmount ?? 0) > 0))
+      bloqueos.push('Es un registro anterior al libro de movimientos.');
+    if (alcance === 'SALIDA') {
+      if (r.entryMode === 'BARCODE' || r.codeBarTicket) bloqueos.push(`${ident} es una estadía de tarjeta: la tarjeta ya se liberó al salir.`);
+      if (movs.some((x) => x.tipo === 'DESCUENTO' || x.tipo === 'CORTESIA')) bloqueos.push('Tiene descuentos o cortesías: se volverían a aplicar al salir de nuevo.');
+      if (r.licensePlateNormalized && await m.getRepository(TicketRegistration).exists({ where: { licensePlateNormalized: r.licensePlateNormalized, departureTime: IsNull() } }))
+        bloqueos.push(`${ident} ya tiene otra estadía adentro.`);
+    }
+    // Los cobros a descontar: con SALIDA, los de la salida (desde que se registró, con un minuto de
+    // margen: el cobro se guarda en el mismo momento); con TODO, todos. No los que pasaron a otra
+    // estadía con «vehículo equivocado» ni los que una eliminación anterior ya descontó.
+    const desde = alcance === 'SALIDA' ? salida.getTime() - 60_000 : -Infinity;
+    const descontar: { mov: Movimiento; neto: Record<string, number> }[] = [];
+    for (const mov of movs) {
+      if (!['SALDO', 'ANTICIPO'].includes(mov.tipo) || !(mov.monto > 0)) continue;
+      if (alcance === 'SALIDA' && (mov.tipo !== 'SALDO' || new Date(mov.fechaHora).getTime() < desde)) continue;
+      if (await this.movidoPorVehiculo(m, mov, r.id) || await this.eliminadoElCobro(m, mov)) continue;
+      // Lo vigente de ese cobro por medio, con sus correcciones de medio aplicadas.
+      const ajustes: { metodo: string; total: string; mp: boolean }[] = await m.query(`SELECT a.metodo::text AS metodo, SUM(a.monto) AS total,
+          bool_or(a.referencia LIKE 'Transferencia MercadoPago %') AS mp
+        FROM movimientos a JOIN correcciones c ON c.id = a."correccionId"
+        WHERE c."movimientoId" = $1 AND c.tipo = 'MEDIO_PAGO' AND c.estado = 'APLICADA' GROUP BY a.metodo`, [mov.id]);
+      const neto: Record<string, number> = { [mov.metodo]: mov.monto };
+      for (const a of ajustes) neto[a.metodo] = (neto[a.metodo] ?? 0) + Number(a.total);
+      // Plata que Mercado Pago confirmó: está en la cuenta y una corrección no la devuelve.
+      if (confirmadoPorMp(mov) || ajustes.some((a) => a.mp)) bloqueos.push(`Un cobro de ${pesos(mov.monto)} lo confirmó Mercado Pago (QR o alias): devolvelo desde Mercado Pago y registralo aparte.`);
+      if (await m.getRepository(Correccion).exists({ where: { movimientoId: mov.id, estado: 'PENDIENTE' } }))
+        bloqueos.push(`Un cobro de ${pesos(mov.monto)} tiene una corrección esperando revisión: resolvela antes.`);
+      descontar.push({ mov, neto });
+    }
+    if (bloqueos.length) throw new ConflictException({ code: 'CORRECCION_NO_APLICABLE', message: `No se puede eliminar: ${bloqueos.join(' ')}` });
+
+    const porMedio: Record<string, number> = {};
+    for (const { neto } of descontar) for (const [metodo, monto] of Object.entries(neto)) porMedio[metodo] = (porMedio[metodo] ?? 0) + monto;
+    const total = Object.values(porMedio).reduce((s, n) => s + n, 0);
+    const efectivo = -(porMedio.CASH ?? 0);
+    const digital = -(total - (porMedio.CASH ?? 0));
+    const permiso = await this.permiso(m, await this.opDeSalida(m, r), actor);
+    const hora = dayjs(salida).tz(TZ).format('HH:mm');
+    const entrada = dayjs.tz(`${r.entryDay} ${r.entryTime}`, 'YYYY-MM-DD HH:mm:ss', TZ);
+    const medios = Object.entries(porMedio).filter(([, n]) => n).map(([metodo, n]) => `${pesos(n)} en ${MEDIO[metodo] ?? metodo}`).join(' y ');
+    const anticipos = movs.filter((x) => x.tipo === 'ANTICIPO').reduce((s, x) => s + x.monto, 0);
+    const caja = efectivo === 0 ? [] : permiso.posteriorAlCierre && permiso.sinContar
+      ? ['La caja de ese turno se cerró sola a las 00:00, sin contar: quien la abra cuenta lo que hay y esta corrección explica la diferencia. El ajuste va a la planilla de hoy.']
+      : permiso.posteriorAlCierre
+      ? ['La caja de ese turno ya se contó: su arqueo no cambia. El ajuste va a la planilla de hoy y queda vinculado a ese cierre.']
+      : [`El efectivo esperado de la caja baja ${pesos(-efectivo)}.`];
+    const lineas = alcance === 'SALIDA'
+      ? [`Se elimina la salida de las ${hora} de ${ident}.`,
+        `${ident} vuelve a figurar adentro${anticipos ? ` con su anticipo de ${pesos(anticipos)}` : ''}.`,
+        total ? `Lo cobrado al salir se descuenta: ${medios}.` : 'No tuvo cobro al salir: la plata no cambia.', ...caja]
+      : [`Se elimina la estadía de ${ident}: entró el ${entrada.format('DD/MM')} a las ${entrada.format('HH:mm')} y salió a las ${hora}.`,
+        total ? `Lo cobrado se descuenta: ${medios}.` : 'No tuvo cobros: la plata no cambia.',
+        'Queda en el historial como eliminada, en $0: la plata no se borra, se compensa con un ajuste.', ...caja];
+    return { ...base, permiso, efectivo, digital, revision: null, bloqueo: null,
+      antes: { alcance, entrada: entrada.toDate().toISOString(), salida: salida.toISOString(), cobrado: total, porMedio, operador: r.exitOperatorName, turnoId: r.exitTurnoId, precio: r.price },
+      despues: { alcance, descontado: total },
+      lineas,
+      aplicar: async (c, tx) => {
+        // Posterior al cierre: el ajuste no entra a ningún turno (su caja ya se contó).
+        const turno = c.posteriorAlCierre ? null : c.imputadaTurnoId;
+        const motivo = alcance === 'SALIDA' ? `Eliminación de la salida de ${ident}` : `Eliminación de la estadía de ${ident}`;
+        const nota = { sourceKey: `correccion:${c.id}`, context: `${ident} · ${pesos(total)}` };
+        for (const { mov, neto } of descontar) {
+          for (const [metodo, monto] of Object.entries(neto)) {
+            if (!monto) continue;
+            await this.movimientos.create({ ticketRegistrationId: r.id, monto: -monto, metodo: metodo as Movimiento['metodo'], tipo: 'AJUSTE', motivo,
+              referencia: `Elimina ${mov.tipo} ${mov.id}`, usuarioId: actor.usuarioId, correccionId: c.id, verificada: true, nota }, tx, turno);
+          }
+        }
+        if (efectivo) await this.cajas.applyTicketPayment(hoy(), efectivo, tx, turno, actor.usuarioId, 'CORRECCION');
+        if (alcance === 'SALIDA') {
+          await tx.getRepository(TicketRegistration).update(r.id, { departureDay: null, departureTime: null, exitTurnoId: null, exitOperatorName: null,
+            origenSalida: null, price: 0, pricingBreakdown: null, priceBracketLabel: null, appliedPricingDayType: null, exceededExpectedStay: false } as never);
+        }
       } };
   }
 
@@ -536,7 +660,7 @@ export class CorreccionesService {
   // La nota en Avisos, vinculada a la operación: para revisar mientras está pendiente.
   private async publicar(m: EntityManager, c: Correccion, actor: Actor) {
     const efecto = c.efecto as { lineas?: string[]; identificacion?: string };
-    const titulo: Record<TipoCorreccion, string> = { IDENTIFICACION: 'Patente', MEDIO_PAGO: 'Medio de pago', RECIBIDO_VUELTO: 'Recibido y vuelto', VEHICULO: 'Vehículo equivocado', OTRO: 'Otro error' };
+    const titulo: Record<TipoCorreccion, string> = { IDENTIFICACION: 'Patente', MEDIO_PAGO: 'Medio de pago', RECIBIDO_VUELTO: 'Recibido y vuelto', VEHICULO: 'Vehículo equivocado', OTRO: 'Otro error', ELIMINAR: 'Eliminación' };
     const estado = { APLICADA: 'aplicada', PENDIENTE: 'pendiente de revisión', RECHAZADA: 'rechazada' }[c.estado];
     await publishAutomaticNote(m, {
       sourceKey: `correccion:${c.id}`, origin: 'Corrección de registro', sourceType: 'TICKET', sourceId: c.registrationId ?? c.paseId ?? c.id,
@@ -600,7 +724,9 @@ export class CorreccionesService {
           efectivoRecibido: vigente.efectivoRecibido, vuelto: vigente.vuelto, recibidoCorregido: vigente.corregido,
           corregido: await this.corregidoDelCobro(m, mov.id), confirmadoPorMp: confirmadoPorMp(mov), directo: permiso.directo, motivoRevision: permiso.revision,
           // Pasó a otra estadía (vehículo equivocado) o llegó de otra: el original y su corrección.
-          movido, deCorreccion: !!mov.correccionId });
+          movido, deCorreccion: !!mov.correccionId,
+          // Lo descontó una eliminación (de la salida o de la estadía): ya no se corrige.
+          eliminado: await this.eliminadoElCobro(m, mov) });
       }
       const medios: Record<string, number> = {};
       for (const mov of movs) if (mov.tipo !== 'CORTESIA' && mov.tipo !== 'DESCUENTO') medios[mov.metodo] = (medios[mov.metodo] ?? 0) + mov.monto;
@@ -615,6 +741,7 @@ export class CorreccionesService {
           motivo: x.motivo, fecha: x.fechaHora, correccionId: x.correccionId, operador: operador(x.usuario) })),
         correcciones: correcciones.map((c) => this.vista(c)), version: await this.versionEstadia(m, id),
         permiso: permisoSalida ? { directo: permisoSalida.directo, motivoRevision: permisoSalida.revision } : null,
+        eliminada: await this.estadiaEliminada(m, id),
         comprobantes: { entrada: true, salida: !!salida } };
     });
   }

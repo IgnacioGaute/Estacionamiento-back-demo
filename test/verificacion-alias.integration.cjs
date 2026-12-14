@@ -532,7 +532,7 @@ test('una anterior con dos autos del mismo importe esperando: no se le ofrece a 
   assert.equal((await movimientosDe(ra.id)).length + (await movimientosDe(rb.id)).length, 0);
 });
 
-test('eliminar una estadía cargada por error: sin cobros se borra; con anticipo, con un cobro esperando o cerrada, no', async () => {
+test('eliminar una estadía cargada por error: sin cobros se borra; con anticipo, con un cobro esperando o cerrada con cobro, no', async () => {
   const ctx = await empresaDePrueba();
   const eliminar = (id) => ctx.en(ctx.playaA, () => tickets.eliminarEstadiaPorError(id));
 
@@ -560,7 +560,9 @@ test('eliminar una estadía cargada por error: sin cobros se borra; con anticipo
   const cerrada = await estadia(ctx, ctx.playaA);
   const s = await ctx.en(ctx.playaA, () => tickets.getCloseSummary(cerrada.id));
   await ctx.en(ctx.playaA, () => tickets.closeRegistrationByPlate(cerrada.id, { closeType: 'PAYMENT', metodo: 'CASH', expectedPrice: s.previewBracket.price, expectedCollected: s.totalCollectedSoFar }, ctx.operador.id));
-  await assert.rejects(eliminar(cerrada.id), /salida registrada/);
+  // Salida con cobro: no se borra, se elimina con una corrección que descuenta la plata.
+  await assert.rejects(eliminar(cerrada.id), /tuvo cobros: se elimina desde «Corregir registro/);
+  assert.ok(await repo(Registration).findOneBy({ id: cerrada.id }));
 });
 
 test('reabrir la pantalla recupera el mismo intento y no duplica', async () => {

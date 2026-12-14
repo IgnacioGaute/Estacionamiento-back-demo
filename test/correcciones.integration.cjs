@@ -337,6 +337,65 @@ test('vehículo equivocado: el cobro pasa al que salió, el otro vuelve adentro 
   assert.notEqual((await repo(Registration).findOneBy({ id: d.id })).departureTime, null, 'nada cambió');
 });
 
+test('eliminar (solo administración): solo la salida vuelve adentro y descuenta el cobro; la estadía entera queda en $0; sin cobros se borra del todo', async () => {
+  const a = await cobrar(ana);
+  await assert.rejects(corregir(ana, a.id, { tipo: 'ELIMINAR', alcance: 'SALIDA' }), codigo('SOLO_ADMINISTRACION'));
+  await assert.rejects(corregir(admin, a.id, { tipo: 'ELIMINAR' }), codigo('ALCANCE_REQUERIDO'));
+
+  // Solo la salida: vuelve a figurar adentro y lo cobrado al salir sale de la caja abierta.
+  const antes = { esperado: await esperado(ana), caja: await cajaHoy() };
+  const soloSalida = await corregir(admin, a.id, { tipo: 'ELIMINAR', alcance: 'SALIDA' });
+  assert.equal(soloSalida.estado, 'APLICADA', JSON.stringify(soloSalida.efecto));
+  const ra = await repo(Registration).findOneBy({ id: a.id });
+  assert.deepEqual([ra.departureDay, ra.departureTime, ra.exitTurnoId], [null, null, null]);
+  assert.equal(await tickets.collectedAmount(ra), 0);
+  assert.deepEqual({ esperado: await esperado(ana), caja: await cajaHoy() }, { esperado: antes.esperado - 1000, caja: antes.caja - 1000 });
+  const ajustes = await repo(Movimiento).find({ where: { correccionId: soloSalida.id } });
+  assert.deepEqual(ajustes.map(m => [m.tipo, m.metodo, m.monto, m.referencia]), [['AJUSTE', 'CASH', -1000, `Elimina SALDO ${a.mov}`]]);
+  // El historial no muestra la salida ni el cobro descontado como un cobro parcial.
+  const filas = (await como(admin, () => historial.listar({}, { page: 1, limit: 200 }, actor(admin)))).data.filter(f => f.registrationId === a.id);
+  assert.deepEqual(filas.map(f => f.tipo).sort(), ['CORRECCION', 'ENTRADA']);
+  // El cobro descontado ya no se corrige; la estadía sí sale de nuevo y se cobra.
+  const pago = (await detalle(admin, a.id)).pagos.find(p => p.id === a.mov);
+  assert.equal(pago.eliminado, true);
+  await assert.rejects(corregir(admin, a.id, { tipo: 'MEDIO_PAGO', movimientoId: a.mov, metodo: 'TRANSFER' }), codigo('COBRO_ELIMINADO'));
+  const s = await como(ana, () => tickets.getCloseSummary(a.id));
+  assert.equal(s.totalCollectedSoFar, 0);
+  await como(ana, () => tickets.closeRegistrationByPlate(a.id, { closeType: 'PAYMENT', metodo: 'CASH', expectedPrice: s.previewBracket.price, expectedCollected: 0 }, ana.id));
+  assert.equal(await tickets.collectedAmount(await repo(Registration).findOneBy({ id: a.id })), 1000);
+
+  // La estadía entera: sigue salida, en $0, y ya no se corrige.
+  const c = await cobrar(ana);
+  const antesTodo = await esperado(ana);
+  const todo = await corregir(admin, c.id, { tipo: 'ELIMINAR', alcance: 'TODO' });
+  assert.equal(todo.estado, 'APLICADA');
+  const rc = await repo(Registration).findOneBy({ id: c.id });
+  assert.notEqual(rc.departureTime, null);
+  assert.equal(await tickets.collectedAmount(rc), 0);
+  assert.equal(await esperado(ana), antesTodo - 1000);
+  const salida = (await como(admin, () => historial.listar({ tipo: 'SALIDA' }, { page: 1, limit: 200 }, actor(admin)))).data.find(f => f.registrationId === c.id);
+  assert.equal(salida.importe, 0);
+  assert.equal((await detalle(admin, c.id)).eliminada, true);
+  await assert.rejects(corregir(admin, c.id, { tipo: 'IDENTIFICACION', patente: 'OTRA1' }), codigo('ESTADIA_ELIMINADA'));
+
+  // Plata que confirmó Mercado Pago no se descuenta sola.
+  const qr = await cobrar(ana);
+  await ds.query(`UPDATE movimientos SET metodo = 'MERCADOPAGO' WHERE id = $1`, [qr.mov]);
+  await assert.rejects(corregir(admin, qr.id, { tipo: 'ELIMINAR', alcance: 'TODO' }), codigo('CORRECCION_NO_APLICABLE'));
+  assert.equal(await repo(Correccion).countBy({ registrationId: qr.id }), 0, 'no queda nada pendiente');
+
+  // Sin cobros: no pasa por una corrección, se borra del todo (también ya salida).
+  const sinCobro = await entrar(ana, 30);
+  const salio = dayjs().tz('America/Argentina/Buenos_Aires');
+  await repo(Registration).update(sinCobro.id, { departureDay: salio.format('YYYY-MM-DD'), departureTime: salio.format('HH:mm:ss') });
+  await assert.rejects(corregir(admin, sinCobro.id, { tipo: 'ELIMINAR', alcance: 'TODO' }), codigo('SIN_COBROS'));
+  const borrada = await como(admin, () => tickets.eliminarEstadiaPorError(sinCobro.id));
+  assert.equal(borrada.salida, `${salio.format('YYYY-MM-DD')} ${salio.format('HH:mm')}`);
+  assert.equal(await repo(Registration).countBy({ id: sinCobro.id }), 0);
+  // Con cobros, el borrado completo no corre: se usa la corrección.
+  await assert.rejects(como(admin, () => tickets.eliminarEstadiaPorError(c.id)), codigo('ESTADIA_CON_COBROS'));
+});
+
 test('una operación que cambió mientras se corregía se vuelve a mirar', async () => {
   const c = await cobrar(ana);
   const d = await detalle(ana, c.id);

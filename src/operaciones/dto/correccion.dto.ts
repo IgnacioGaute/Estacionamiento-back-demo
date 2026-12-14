@@ -37,6 +37,9 @@ export class CorreccionDto {
 
   // VEHICULO: la estadía que de verdad salió (sigue figurando adentro).
   @IsOptional() @IsUUID() destinoRegistrationId?: string;
+
+  // ELIMINAR: solo la salida (el vehículo vuelve a figurar adentro) o la estadía entera.
+  @IsOptional() @IsIn(['SALIDA', 'TODO']) alcance?: 'SALIDA' | 'TODO';
 }
 
 export class ResolverCorreccionDto {

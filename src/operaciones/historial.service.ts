@@ -51,7 +51,9 @@ export function ramasHistorial(rango: (expr: string) => string): string[] {
      LEFT JOIN LATERAL (SELECT SUM(total)::int AS importe, jsonb_object_agg(metodo, total) FILTER (WHERE total <> 0) AS medios FROM (
          SELECT m.metodo::text AS metodo, SUM(m.monto)::int AS total FROM movimientos m
            LEFT JOIN correcciones cc ON cc.id = m."correccionId" LEFT JOIN movimientos o ON o.id = cc."movimientoId"
-          WHERE m."ticketRegistrationId" = r.id AND (m.tipo = 'SALDO' OR (m.tipo = 'AJUSTE' AND (cc.tipo = 'VEHICULO' OR o.tipo = 'SALDO')))
+          WHERE m."ticketRegistrationId" = r.id AND (m.tipo = 'SALDO' OR (m.tipo = 'AJUSTE' AND (cc.tipo = 'VEHICULO' OR o.tipo = 'SALDO'
+            -- Una eliminación descuenta cada cobro con un ajuste que lo nombra («Elimina SALDO <id>»).
+            OR (cc.tipo = 'ELIMINAR' AND m.referencia LIKE 'Elimina SALDO %'))))
           GROUP BY m.metodo) x) pago ON true
      LEFT JOIN LATERAL (SELECT ${recibidoVigente('m', 'efectivoRecibido')} AS recibido, ${recibidoVigente('m', 'vuelto')} AS vuelto FROM movimientos m
          WHERE m."ticketRegistrationId" = r.id AND m.tipo = 'SALDO' AND m.metodo = 'CASH' AND m.monto > 0 ORDER BY m.sequence DESC LIMIT 1) rv ON true
@@ -67,12 +69,15 @@ export function ramasHistorial(rango: (expr: string) => string): string[] {
      LEFT JOIN LATERAL (SELECT SUM(x.total) - m.monto AS neto, jsonb_object_agg(x.metodo, x.total) FILTER (WHERE x.total <> 0) AS medios FROM (
          SELECT metodo, SUM(monto)::int AS total FROM (
            SELECT m.metodo::text AS metodo, m.monto
-           UNION ALL SELECT a.metodo::text, a.monto FROM movimientos a JOIN correcciones c ON c.id = a."correccionId" WHERE c."movimientoId" = m.id AND c.tipo = 'MEDIO_PAGO') y
+           UNION ALL SELECT a.metodo::text, a.monto FROM movimientos a JOIN correcciones c ON c.id = a."correccionId" WHERE c."movimientoId" = m.id AND c.tipo = 'MEDIO_PAGO'
+           UNION ALL SELECT a.metodo::text, a.monto FROM movimientos a JOIN correcciones c ON c.id = a."correccionId" WHERE c.tipo = 'ELIMINAR' AND a.referencia = 'Elimina ' || m.tipo || ' ' || m.id) y
          GROUP BY metodo) x) aj ON true
      WHERE m."correccionId" IS NULL AND m.tipo IN ('ANTICIPO', 'SALDO', 'AJUSTE')
        AND NOT (m.tipo = 'SALDO' AND r."departureTime" IS NOT NULL)
        -- El cobro de una salida registrada sobre el vehículo equivocado pasó al que salió: no es un cobro parcial de este.
        AND NOT (m.tipo = 'SALDO' AND EXISTS (SELECT 1 FROM correcciones v WHERE v.tipo = 'VEHICULO' AND v.estado = 'APLICADA' AND v."registrationId" = r.id AND COALESCE(v."aplicadaEl", v."createdAt") > m."fechaHora"))
+       -- El cobro de una salida eliminada (la estadía volvió a figurar adentro): se descontó, no es un cobro parcial.
+       AND NOT (m.tipo = 'SALDO' AND EXISTS (SELECT 1 FROM movimientos a JOIN correcciones v ON v.id = a."correccionId" WHERE v.tipo = 'ELIMINAR' AND a.referencia = 'Elimina SALDO ' || m.id))
        AND ${rango('m."fechaHora"')}`,
     // Estadías por día, semana o mes: el alta (con su cobro si se cobró al registrarla) y el retiro.
     `SELECT 'P:' || d.id, 'PASE', d."createdAt" AT TIME ZONE current_setting('TimeZone'), NULL::uuid, d.id,

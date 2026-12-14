@@ -1,7 +1,9 @@
 import { Column, CreateDateColumn, Entity, Index, JoinColumn, ManyToOne, PrimaryGeneratedColumn } from 'typeorm';
 import { Playa } from 'src/tenancy/entities/playa.entity';
 
-export const TIPOS_CORRECCION = ['IDENTIFICACION', 'MEDIO_PAGO', 'RECIBIDO_VUELTO', 'VEHICULO', 'OTRO'] as const;
+// ELIMINAR: una salida (o la estadía entera) que no tenía que existir; solo administración. OTRO
+// ya no se ofrece, pero se conserva para las correcciones guardadas y las que esperan revisión.
+export const TIPOS_CORRECCION = ['IDENTIFICACION', 'MEDIO_PAGO', 'RECIBIDO_VUELTO', 'VEHICULO', 'OTRO', 'ELIMINAR'] as const;
 export type TipoCorreccion = (typeof TIPOS_CORRECCION)[number];
 // APLICADA: el cambio ya rige. PENDIENTE: espera la revisión de administración, sin efecto todavía
 // (tampoco sobre el efectivo esperado). RECHAZADA: revisada y no aplicada; queda como constancia.

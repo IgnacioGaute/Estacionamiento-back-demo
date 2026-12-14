@@ -1987,34 +1987,44 @@ async removePriceBracket(id: string) {
   }
 
   /**
-   * Elimina una estadía que se registró por error (patente equivocada, doble carga). Solo si sigue
-   * abierta, sin ningún cobro ni anticipo y sin un QR o una transferencia al alias esperando el
-   * pago: con plata de por medio no se borra nada, el libro de movimientos no se toca (se registra
-   * la salida y se corrige con un ajuste). Libera la tarjeta física si tenía; el link de su
-   * comprobante de entrada deja de abrir (readPublic). Queda en la Actividad (audit-policy) con la
-   * patente y la hora de entrada.
+   * Elimina una estadía que se registró por error (patente equivocada, doble carga). Abierta o ya
+   * salida, siempre sin ningún movimiento (cobro, anticipo, cortesía), sin correcciones y sin un QR o
+   * una transferencia al alias esperando el pago: con plata de por medio no se borra nada, el libro
+   * de movimientos no se toca (se descuenta con «Corregir registro → Eliminar», que deja ajustes).
+   * Libera la tarjeta física si tenía; los links de sus comprobantes dejan de abrir (readPublic).
+   * Queda en la Actividad (audit-policy) con la patente, la entrada y la salida.
    */
   async eliminarEstadiaPorError(id: string) {
     const eliminada = await operationTransaction(this.dataSource, async manager => {
       const registration = await manager.getRepository(TicketRegistration).findOne({ where: { id }, lock: { mode: 'pessimistic_write' } });
       if (!registration) throw new NotFoundException('Registro no encontrado.');
-      return this.quitarEstadiaAbierta(manager, registration);
+      return this.quitarEstadiaAbierta(manager, registration, { permitirSalida: true });
     });
     // Las pantallas la sacan de la lista de vehículos adentro.
     this.ticketGateway.emitNewRegistration({ id, eliminada: true });
     return eliminada;
   }
 
-  // Quita una estadía abierta y sin plata (eliminarEstadiaPorError, pasarAPase), con la fila ya
-  // bloqueada por quien llama.
-  private async quitarEstadiaAbierta(manager: EntityManager, registration: TicketRegistration) {
+  // Quita una estadía sin plata, con la fila ya bloqueada por quien llama: abierta (pasarAPase) o,
+  // con `permitirSalida`, también ya salida (eliminarEstadiaPorError, solo administración).
+  private async quitarEstadiaAbierta(manager: EntityManager, registration: TicketRegistration, opciones: { permitirSalida?: boolean } = {}) {
       const id = registration.id;
       const repository = manager.getRepository(TicketRegistration);
-      if (registration.departureTime)
+      const salio = !!registration.departureTime;
+      if (salio && !opciones.permitirSalida)
         throw new BadRequestException({ code: 'ESTADIA_CERRADA', message: 'Esta estadía ya tiene la salida registrada: no se puede eliminar.' });
       const cobros = await manager.getRepository(Movimiento).count({ where: { ticketRegistration: { id } } });
       if (cobros > 0 || Number(registration.advancePaidAmount ?? 0) > 0 || Number(registration.legacyCollectedOffset ?? 0) > 0)
-        throw new BadRequestException({ code: 'ESTADIA_CON_COBROS', message: 'Esta estadía tiene cobros o anticipos: no se puede eliminar. Registrá la salida y, si hace falta, corregilo con un ajuste.' });
+        throw new BadRequestException({ code: 'ESTADIA_CON_COBROS', message: salio
+          ? 'Esta estadía tuvo cobros: se elimina desde «Corregir registro → Eliminar», que descuenta la plata con un ajuste.'
+          : 'Esta estadía tiene cobros o anticipos: no se puede eliminar. Registrá la salida y, si hace falta, corregilo con un ajuste.' });
+      // Una corrección la referencia (y queda como constancia; antes la base rechazaba el borrado): se
+      // elimina con una corrección, que necesita la salida registrada.
+      const [corr] = await manager.query(`SELECT EXISTS(SELECT 1 FROM correcciones WHERE "registrationId" = $1 OR "destinoRegistrationId" = $1) AS hay`, [id]);
+      if (corr?.hay)
+        throw new BadRequestException({ code: 'ESTADIA_CON_CORRECCIONES', message: salio
+          ? 'Esta estadía tiene correcciones: se elimina desde «Corregir registro → Eliminar».'
+          : 'Esta estadía tiene correcciones: registrá la salida y eliminala desde «Corregir registro».' });
       const [enCurso] = await manager.query(
         `SELECT (SELECT count(*) FROM cobros_mercadopago WHERE "registrationId" = $1 AND estado = 'PENDIENTE')
               + (SELECT count(*) FROM cobros_transferencia WHERE "registrationId" = $1 AND estado IN ('ESPERANDO', 'REVISION')) AS n`,
@@ -2024,23 +2034,25 @@ async removePriceBracket(id: string) {
         throw new BadRequestException({ code: 'COBRO_EN_CURSO', message: 'Hay un cobro con QR o al alias esperando el pago: cancelalo antes de eliminar la estadía.' });
       const conTicket = await repository.findOne({ where: { id }, relations: ['ticket'] });
       // Los turnos guardan cuántos vehículos había adentro al empezar («Recibidos») y al
-      // terminar («Quedan dentro»). Esta estadía, que nunca salió, quedó contada en cada foto
-      // tomada después de su entrada (si ya existía en ese momento): se descuenta, así el turno
-      // muestra lo que de verdad había. Salidas, entradas e informes se cuentan en vivo.
+      // terminar («Quedan dentro»). Esta estadía quedó contada en cada foto tomada después de su
+      // entrada (si ya existía en ese momento) y, si salió, antes de su salida: se descuenta, así el
+      // turno muestra lo que de verdad había. Salidas, entradas e informes se cuentan en vivo.
       await manager.query(
         `WITH e AS (
            SELECT (("entryDay"::date + COALESCE("entryTime"::time, '00:00'::time)) AT TIME ZONE $2) AS entrada,
+                  CASE WHEN "departureDay" IS NOT NULL AND "departureTime" IS NOT NULL
+                    THEN (("departureDay"::date + "departureTime"::time) AT TIME ZONE $2) END AS salida,
                   "createdAt" AS creada, "playaId"
-           FROM ticket_registrations WHERE id = $1)
+           FROM ticket_registrations WHERE id = $1),
+         f AS (SELECT t.id,
+             (t."vehiculosInicio" IS NOT NULL AND t."fechaApertura" > e.entrada AND t."fechaApertura" > e.creada AND (e.salida IS NULL OR t."fechaApertura" < e.salida)) AS inicio,
+             (t."vehiculosFin" IS NOT NULL AND t."fechaCierre" > e.entrada AND t."fechaCierre" > e.creada AND (e.salida IS NULL OR t."fechaCierre" < e.salida)) AS fin
+           FROM turnos t, e WHERE t."playaId" = e."playaId")
          UPDATE turnos t SET
-           "vehiculosInicio" = CASE WHEN t."vehiculosInicio" IS NOT NULL AND t."fechaApertura" > e.entrada AND t."fechaApertura" > e.creada
-             THEN GREATEST(t."vehiculosInicio" - 1, 0) ELSE t."vehiculosInicio" END,
-           "vehiculosFin" = CASE WHEN t."vehiculosFin" IS NOT NULL AND t."fechaCierre" > e.entrada AND t."fechaCierre" > e.creada
-             THEN GREATEST(t."vehiculosFin" - 1, 0) ELSE t."vehiculosFin" END
-         FROM e
-         WHERE t."playaId" = e."playaId"
-           AND ((t."vehiculosInicio" IS NOT NULL AND t."fechaApertura" > e.entrada AND t."fechaApertura" > e.creada)
-             OR (t."vehiculosFin" IS NOT NULL AND t."fechaCierre" > e.entrada AND t."fechaCierre" > e.creada))`,
+           "vehiculosInicio" = CASE WHEN f.inicio THEN GREATEST(t."vehiculosInicio" - 1, 0) ELSE t."vehiculosInicio" END,
+           "vehiculosFin" = CASE WHEN f.fin THEN GREATEST(t."vehiculosFin" - 1, 0) ELSE t."vehiculosFin" END
+         FROM f
+         WHERE t.id = f.id AND (f.inicio OR f.fin)`,
         [id, 'America/Argentina/Buenos_Aires'],
       );
       // El comprobante de entrada no se borra (la playa solo puede crearlos): su link deja de
@@ -2050,6 +2062,7 @@ async removePriceBracket(id: string) {
         id,
         patente: registration.licensePlateOriginal || conTicket?.ticket?.codeBar || registration.lastNameCustomer || null,
         entrada: [registration.entryDay, registration.entryTime?.slice(0, 5)].filter(Boolean).join(' ') || null,
+        salida: [registration.departureDay, registration.departureTime?.slice(0, 5)].filter(Boolean).join(' ') || null,
       };
   }
 

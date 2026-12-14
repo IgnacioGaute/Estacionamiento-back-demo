@@ -73,11 +73,12 @@ export const AUDIT_RULES: Record<string, Record<string, AuditRule>> = {
       accion: 'TARIFA_DIA_ELIMINADA',
       entidad: 'tarifa por día/semana',
     },
-    // Una estadía abierta cargada por error: qué patente y cuándo había entrado.
+    // Una estadía sin cobros cargada por error (adentro o ya salida): qué patente, cuándo había
+    // entrado y, si salió, cuándo.
     eliminarEstadia: {
       accion: 'ESTADIA_ELIMINADA',
       entidad: 'estadía cargada por error',
-      respuesta: ['patente', 'entrada'],
+      respuesta: ['patente', 'entrada', 'salida'],
     },
     createPriceBracket: {
       accion: 'FRANJA_CREADA',
