@@ -155,7 +155,7 @@ export const AUDIT_RULES: Record<string, Record<string, AuditRule>> = {
     corregirDatos: {
       accion: 'ESTADIA_DATOS_CORREGIDOS',
       entidad: 'estadía',
-      respuesta: ['patente', 'patenteAnterior', 'tipo', 'tipoAnterior'],
+      respuesta: ['patente', 'patenteAnterior', 'tipo', 'tipoAnterior', 'datosCorregidos'],
     },
     // Un pase por día, semana o mes borrado por administración (cargado por error).
     removeRegistrationForDay: {

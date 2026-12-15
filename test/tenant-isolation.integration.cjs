@@ -1399,10 +1399,10 @@ test('cámara: el operador resuelve una patente exacta solo en su playa', async 
 test('frecuentes: la búsqueda filtra visitas y contactos por coincidencia real', async () => {
   const playa = await ds.getRepository(Playa).save({ nombre: 'Búsqueda de frecuentes', empresaId: b.empresaId });
   const scope = { ...b, playaId: playa.id };
-  const save = (plate, name, phone = null) => ds.getRepository(Registration).save({
+  const save = (plate, name, phone = null, documento = null) => ds.getRepository(Registration).save({
     playaId: scope.playaId, description: 'Frequent search', price: 0, noPlate: false,
     licensePlateOriginal: plate, licensePlateNormalized: plate, vehicleType: 'AUTO',
-    lastNameCustomer: name, phoneCustomer: phone, entryDay: '2026-10-07', entryTime: '10:00:00',
+    lastNameCustomer: name, phoneCustomer: phone, documentoCustomer: documento, entryDay: '2026-10-07', entryTime: '10:00:00',
   });
   await scoped(scope, async () => {
     for (const plate of ['AX246CD', 'ABC246', '246ABC']) {
@@ -1411,6 +1411,8 @@ test('frecuentes: la búsqueda filtra visitas y contactos por coincidencia real'
     }
     await save('A246BCD', 'Pérez', '5491176543210');
     await save('AX999CD', 'Sin contacto'); // Una visita sin teléfono no es frecuente.
+    // La playa gratuita pide DNI en vez de teléfono: con una visita ya se lo encuentra por DNI.
+    await save('DN135EF', 'Rossi', null, '30123456');
   });
   const search = async (query, limit = 6) => (await request(app.getHttpServer())
     .get('/tickets/registrations/frequent')
@@ -1426,6 +1428,9 @@ test('frecuentes: la búsqueda filtra visitas y contactos por coincidencia real'
   assert.deepEqual(plates(await search('garcía')), ['246ABC', 'ABC246', 'AX246CD']);
   assert.deepEqual(plates(await search('pére')), ['A246BCD']);
   assert.deepEqual(plates(await search('765432')), ['A246BCD']);
+  const porDni = await search('3012345');
+  assert.deepEqual(plates(porDni), ['DN135EF']);
+  assert.equal(porDni.data[0].documentoCustomer, '30123456');
   assert.deepEqual(plates(await search('%')), []);
   assert.deepEqual(plates(await search('_')), []);
   const page = await search('garcía', 1);

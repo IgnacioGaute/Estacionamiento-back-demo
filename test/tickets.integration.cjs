@@ -1091,6 +1091,29 @@ test('corregir datos al cobrar: otro tipo pasa a sus tarifas y la patente se nor
   await assert.rejects(tickets.corregirDatosEstadia(r.id, { vehicleType: 'AUTO' }, user.id), /salida registrada/);
 });
 
+test('corregir datos al cobrar: apellido, WhatsApp, DNI y modelo, sin tocar lo que se cobra', async () => {
+  const r = await age(await tickets.createRegistrationByPlate({ vehicleType: 'AUTO', licensePlate: 'DATO' + (++counter), lastNameCustomer: 'Perez', phoneCustomer: '5491112345678', modeloVehiculo: 'Fiat Uno' }));
+  const sinPatente = await age(await tickets.createRegistrationByPlate({ vehicleType: 'AUTO', noPlate: true, lastNameCustomer: 'Gomez' }));
+  try {
+    const precio = (await tickets.getCloseSummary(r.id)).previewBracket.price;
+    // null es «se borra» (lo que llega del DTO cuando el campo viene vacío); sin enviar, no cambia.
+    const res = await tickets.corregirDatosEstadia(r.id, { lastNameCustomer: 'Pérez', phoneCustomer: null, documentoCustomer: '30123456', modeloVehiculo: 'Fiat Palio' }, user.id);
+    assert.equal(res.summary.previewBracket.price, precio, 'los datos del cliente no cambian el importe');
+    // A la Actividad va qué se corrigió, no el teléfono ni el DNI.
+    assert.equal(res.datosCorregidos, 'apellido, WhatsApp, DNI, modelo');
+    const guardada = await ds.getRepository(Registration).findOneBy({ id: r.id });
+    assert.deepEqual([guardada.lastNameCustomer, guardada.phoneCustomer, guardada.documentoCustomer, guardada.modeloVehiculo], ['Pérez', null, '30123456', 'Fiat Palio']);
+    assert.equal((await tickets.corregirDatosEstadia(r.id, { lastNameCustomer: 'Pérez' }, user.id)).datosCorregidos, null, 'lo mismo que figura no es un cambio');
+    // Sin patente, el apellido la identifica: se corrige, pero no se borra.
+    await assert.rejects(tickets.corregirDatosEstadia(sinPatente.id, { lastNameCustomer: null }, user.id), /necesita el apellido/);
+    await tickets.corregirDatosEstadia(sinPatente.id, { lastNameCustomer: 'Gómez' }, user.id);
+    assert.equal((await ds.getRepository(Registration).findOneBy({ id: sinPatente.id })).lastNameCustomer, 'Gómez');
+  } finally {
+    await tickets.closeRegistrationByPlate(r.id, await payload(r.id), user.id);
+    await tickets.closeRegistrationByPlate(sinPatente.id, await payload(sinPatente.id), user.id);
+  }
+});
+
 test('pase: corrige patente, tipo (solo sin cobrar) y desde cuándo está, sin mover la fecha de alta', async () => {
   if (!(await tickets.getVehicleTypes()).some(t => t.code === 'CAMIONETA')) await tickets.createVehicleType({ code: 'CAMIONETA', name: 'Camioneta' });
   // Usa las tarifas por día que haya (otra prueba deja la de auto) y carga las que falten.

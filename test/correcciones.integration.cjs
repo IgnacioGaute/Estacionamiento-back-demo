@@ -291,6 +291,23 @@ test('patente: se corrige en una salida registrada sin recalcular la tarifa y si
   await assert.rejects(corregir(beto, adentro.id, { tipo: 'IDENTIFICACION', patente: 'XX999XX' }), codigo('USAR_CORREGIR_ESTADIA'));
 });
 
+test('tipo de vehículo: se corrige en una salida registrada sin recalcular lo cobrado', async () => {
+  const c = await cobrar(ana);
+  const adentro = await entrar(beto, 10);
+  const antes = { esperado: await esperado(ana), caja: await cajaHoy(), movs: await repo(Movimiento).count() };
+  await assert.rejects(corregir(ana, c.id, { tipo: 'TIPO_VEHICULO', vehicleType: 'AUTO' }), codigo('SIN_CAMBIOS'));
+  await assert.rejects(corregir(ana, c.id, { tipo: 'TIPO_VEHICULO', vehicleType: 'NOEXISTE' }), codigo('TIPO_INVALIDO'));
+  const ok = await corregir(ana, c.id, { tipo: 'TIPO_VEHICULO', vehicleType: 'CAMIONETA' });
+  assert.equal(ok.estado, 'APLICADA');
+  assert.deepEqual([ok.antes, ok.despues], [{ vehicleType: 'AUTO' }, { vehicleType: 'CAMIONETA' }]);
+  assert.ok(ok.efecto.lineas.includes('Después: Camioneta.'));
+  const r = await repo(Registration).findOneBy({ id: c.id });
+  assert.deepEqual([r.vehicleType, r.price], ['CAMIONETA', 1000]);
+  assert.deepEqual({ esperado: await esperado(ana), caja: await cajaHoy(), movs: await repo(Movimiento).count() }, antes);
+  // La que sigue adentro se corrige desde el cobro, que sí pasa a la tarifa del tipo nuevo.
+  await assert.rejects(corregir(beto, adentro.id, { tipo: 'TIPO_VEHICULO', vehicleType: 'CAMIONETA' }), codigo('USAR_CORREGIR_ESTADIA'));
+});
+
 test('vehículo equivocado: el cobro pasa al que salió, el otro vuelve adentro y la caja no cambia; si no cierra, queda para revisión', async () => {
   const b = await entrar(ana, 30);
   const a = await cobrar(ana, {}, 30);

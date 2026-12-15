@@ -1614,7 +1614,9 @@ async removePriceBracket(id: string) {
         SELECT 1 FROM cobros_mercadopago WHERE "registrationId"=$1 AND tipo='HORA' AND estado='PENDIENTE'
         UNION ALL SELECT 1 FROM cobros_transferencia WHERE "registrationId"=$1 AND tipo='HORA' AND estado IN ('ESPERANDO','REVISION')
       ) AS present`, [id]);
-      if (pending.present) throw new ConflictException('Cancelá el cobro pendiente antes de corregir la estadía.');
+      // Los datos del cliente solos no tocan el cobro: se corrigen aunque haya un QR o alias esperando.
+      const tocaElCobro = dto.licensePlate !== undefined || (!!dto.vehicleType && dto.vehicleType !== tipoAnterior);
+      if (pending.present && tocaElCobro) throw new ConflictException('Cancelá el cobro pendiente antes de corregir la estadía.');
 
       if (dto.licensePlate !== undefined) {
         if (conTicket?.ticket || registration.entryMode === 'BARCODE') throw new BadRequestException('Es una estadía de tarjeta: no tiene patente para corregir.');
@@ -1644,14 +1646,29 @@ async removePriceBracket(id: string) {
         }
         registration.vehicleType = dto.vehicleType as any;
       }
+
+      // Los datos del cliente cargados al entrar (apellido, WhatsApp o DNI, modelo). No cambian lo que
+      // se cobra. Sin patente, el apellido es lo que la identifica: no se puede borrar.
+      const datos = { lastNameCustomer: 'apellido', phoneCustomer: 'WhatsApp', documentoCustomer: 'DNI', modeloVehiculo: 'modelo' } as const;
+      const datosCorregidos: string[] = [];
+      for (const campo of Object.keys(datos) as (keyof typeof datos)[]) {
+        const valor = dto[campo];
+        if (valor === undefined || valor === (registration[campo] ?? null)) continue;
+        if (campo === 'lastNameCustomer' && valor === null && registration.noPlate)
+          throw new BadRequestException('Una estadía sin patente necesita el apellido para identificarla.');
+        registration[campo] = valor;
+        datosCorregidos.push(datos[campo]);
+      }
       await repo.save(registration);
       return {
         summary: await this.getResumenSalida(id, manager),
-        // Para la Actividad (AuditInterceptor copia estos de la respuesta).
+        // Para la Actividad (AuditInterceptor copia estos de la respuesta). De los datos del cliente,
+        // solo cuáles cambiaron: el teléfono y el DNI no van a la Actividad.
         patente: registration.licensePlateOriginal || registration.codeBarTicket || '',
         patenteAnterior,
         tipo: registration.vehicleType ?? tipoAnterior,
         tipoAnterior,
+        datosCorregidos: datosCorregidos.join(', ') || null,
       };
     });
     this.ticketGateway.emitNewRegistration(result.summary.registration);
@@ -2161,6 +2178,8 @@ async removePriceBracket(id: string) {
       .addSelect('MAX(r.licensePlateOriginal)', 'licensePlateOriginal')
       .addSelect('MAX(r.lastNameCustomer)', 'lastNameCustomer')
       .addSelect(`(ARRAY_AGG(r."phoneCustomer" ORDER BY r."createdAt" DESC, r.id DESC) FILTER (WHERE r."phoneCustomer" IS NOT NULL AND r."phoneCustomer" <> ''))[1]`, 'phoneCustomer')
+      // El DNI es el contacto de la playa gratuita (no pide teléfono): se busca y se identifica igual.
+      .addSelect(`(ARRAY_AGG(r."documentoCustomer" ORDER BY r."createdAt" DESC, r.id DESC) FILTER (WHERE r."documentoCustomer" IS NOT NULL AND r."documentoCustomer" <> ''))[1]`, 'documentoCustomer')
       .addSelect('MAX(r.vehicleType)', 'vehicleType')
       .addSelect('COUNT(*)', 'visits')
       .addSelect('MIN(r.entryDay)', 'firstVisit')
@@ -2179,8 +2198,8 @@ async removePriceBracket(id: string) {
     if (filters.vehicleType) qb.andWhere('r.vehicleType = :vehicleType', { vehicleType: filters.vehicleType });
 
     // El filtro de texto debe aplicarse también a quienes califican por cantidad de visitas.
-    qb.having(`(COUNT(*) >= :minVisits OR BOOL_OR(r."phoneCustomer" IS NOT NULL AND r."phoneCustomer" <> ''))`, { minVisits });
-    if (filters.search?.trim()) qb.andHaving(`CONCAT_WS(' ', r."licensePlateNormalized", MAX(r."lastNameCustomer"), MAX(r."phoneCustomer")) ILIKE :search`, { search: '%' + filters.search.slice(0, 120).trim().replace(/[\\%_]/g, '\\$&') + '%' });
+    qb.having(`(COUNT(*) >= :minVisits OR BOOL_OR(r."phoneCustomer" IS NOT NULL AND r."phoneCustomer" <> '') OR BOOL_OR(r."documentoCustomer" IS NOT NULL AND r."documentoCustomer" <> ''))`, { minVisits });
+    if (filters.search?.trim()) qb.andHaving(`CONCAT_WS(' ', r."licensePlateNormalized", MAX(r."lastNameCustomer"), MAX(r."phoneCustomer"), MAX(r."documentoCustomer")) ILIKE :search`, { search: '%' + filters.search.slice(0, 120).trim().replace(/[\\%_]/g, '\\$&') + '%' });
     let total = 0;
     if (pagination) {
       const [sql, params] = qb.getQueryAndParameters();
@@ -2202,6 +2221,7 @@ async removePriceBracket(id: string) {
         licensePlateOriginal: row.licensePlateOriginal as string,
         lastNameCustomer: row.lastNameCustomer as string | null,
         phoneCustomer: row.phoneCustomer as string | null,
+        documentoCustomer: row.documentoCustomer as string | null,
         vehicleType: row.vehicleType as string,
         visits,
         firstVisit,

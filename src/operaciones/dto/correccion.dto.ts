@@ -24,6 +24,9 @@ export class CorreccionDto {
   // IDENTIFICACION: la patente correcta.
   @IsOptional() @IsString() @MaxLength(20) patente?: string;
 
+  // TIPO_VEHICULO: el tipo correcto (código de ticket_vehicle_types).
+  @IsOptional() @Matches(/^[A-Z][A-Z0-9_]{0,31}$/) vehicleType?: string;
+
   // MEDIO_PAGO y RECIBIDO_VUELTO: el cobro (movimiento) corregido.
   @IsOptional() @IsUUID() movimientoId?: string;
   // MEDIO_PAGO: el medio correcto y cuánto de ese cobro (en un pago mixto, la parte equivocada).

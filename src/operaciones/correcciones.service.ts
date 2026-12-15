@@ -14,6 +14,7 @@ import { TicketsService } from 'src/tickets/tickets.service';
 import { TicketRegistration } from 'src/tickets/entities/ticket-registration.entity';
 import { TicketRegistrationForDay } from 'src/tickets/entities/ticket-registration-for-day.entity';
 import { TicketScheduleSettings } from 'src/tickets/entities/ticket-schedule-settings.entity';
+import { VehicleTypeEntity } from 'src/tickets/entities/vehicle-type.entity';
 import { normalizePlate, toSearchKey } from 'src/tickets/utils/license-plate.util';
 import { Turno } from 'src/turnos/entities/turno.entity';
 import { CashSession } from 'src/turnos/entities/cash-session.entity';
@@ -36,7 +37,7 @@ export interface VerificacionParaCorreccion {
 export type Actor = { usuarioId: string; rol?: string | null };
 // `sinContar`: la caja de la operación se cerró sola a las 00:00, sin arqueo; se cuenta al abrirla.
 type Permiso = { directo: boolean; revision: string | null; turnoId: string | null; imputadaTurnoId: string | null; posteriorAlCierre: boolean; sinContar?: boolean };
-type Datos = Pick<CorreccionDto, 'tipo' | 'registrationId' | 'paseId' | 'motivo' | 'detalle' | 'patente' | 'movimientoId' | 'metodo' | 'importe' | 'operacionId' | 'efectivoRecibido' | 'destinoRegistrationId' | 'alcance'>;
+type Datos = Pick<CorreccionDto, 'tipo' | 'registrationId' | 'paseId' | 'motivo' | 'detalle' | 'patente' | 'vehicleType' | 'movimientoId' | 'metodo' | 'importe' | 'operacionId' | 'efectivoRecibido' | 'destinoRegistrationId' | 'alcance'>;
 type Plan = {
   registrationId: string | null; paseId: string | null; movimientoId: string | null; destinoRegistrationId: string | null;
   identificacion: string; permiso: Permiso;
@@ -336,6 +337,25 @@ export class CorreccionesService {
           aplicar: async (_c, tx) => {
             await tx.getRepository(TicketRegistration).update(r.id, { licensePlateOriginal: original, licensePlateNormalized: normalizada,
               licensePlateSearch: toSearchKey(normalizada), noPlate: false });
+          } };
+      }
+      case 'TIPO_VEHICULO': {
+        // Como la patente: una salida ya registrada, sin recalcular lo cobrado. La que sigue adentro se
+        // corrige desde el cobro, que sí pasa a la tarifa del tipo nuevo (corregirDatosEstadia).
+        if (!r.departureTime) throw new BadRequestException({ code: 'USAR_CORREGIR_ESTADIA', message: 'La estadía sigue adentro: corregila desde Cobrar salida → Corregir.' });
+        const tipos = m.getRepository(VehicleTypeEntity);
+        const actual = r.vehicleType ?? r.ticket?.vehicleType ?? null;
+        const nuevo = d.vehicleType ? await tipos.findOneBy({ code: d.vehicleType, enabled: true }) : null;
+        if (!nuevo) throw new BadRequestException({ code: 'TIPO_INVALIDO', message: 'Elegí un tipo de vehículo habilitado.' });
+        if (nuevo.code === actual) throw new BadRequestException({ code: 'SIN_CAMBIOS', message: 'Es el mismo tipo que figura.' });
+        const anterior = actual ? (await tipos.findOneBy({ code: actual }))?.name ?? actual : 'sin tipo';
+        const permiso = await this.permiso(m, await this.opDeSalida(m, r), actor);
+        return { ...base, permiso, revision: permiso.revision,
+          antes: { vehicleType: actual }, despues: { vehicleType: nuevo.code },
+          lineas: [`Antes: ${anterior}.`, `Después: ${nuevo.name}.`,
+            'No cambia el importe ni la tarifa: se cobró con la tarifa del tipo que figuraba.'],
+          aplicar: async (_c, tx) => {
+            await tx.getRepository(TicketRegistration).update(r.id, { vehicleType: nuevo.code as TicketRegistration['vehicleType'] });
           } };
       }
       case 'VEHICULO':
@@ -640,7 +660,7 @@ export class CorreccionesService {
         const plan = await this.planificar(m, {
           tipo: c.tipo, registrationId: c.registrationId ?? undefined, paseId: c.paseId ?? undefined, movimientoId: c.movimientoId ?? undefined,
           destinoRegistrationId: c.destinoRegistrationId ?? undefined, motivo: c.motivo, detalle: c.detalle ?? undefined,
-          patente: despues.patente, metodo: despues.metodo, importe: despues.importe, efectivoRecibido: despues.efectivoRecibido,
+          patente: despues.patente, vehicleType: despues.vehicleType, metodo: despues.metodo, importe: despues.importe, efectivoRecibido: despues.efectivoRecibido,
           operacionId: dto.operacionId ?? despues.operacionId,
         }, actor, c.id);
         if (plan.bloqueo) throw new ConflictException({ code: 'CORRECCION_NO_APLICABLE', message: `${plan.bloqueo} Resolvela a mano y marcala como rechazada con lo que se hizo.` });
@@ -660,7 +680,7 @@ export class CorreccionesService {
   // La nota en Avisos, vinculada a la operación: para revisar mientras está pendiente.
   private async publicar(m: EntityManager, c: Correccion, actor: Actor) {
     const efecto = c.efecto as { lineas?: string[]; identificacion?: string };
-    const titulo: Record<TipoCorreccion, string> = { IDENTIFICACION: 'Patente', MEDIO_PAGO: 'Medio de pago', RECIBIDO_VUELTO: 'Recibido y vuelto', VEHICULO: 'Vehículo equivocado', OTRO: 'Otro error', ELIMINAR: 'Eliminación' };
+    const titulo: Record<TipoCorreccion, string> = { IDENTIFICACION: 'Patente', TIPO_VEHICULO: 'Tipo de vehículo', MEDIO_PAGO: 'Medio de pago', RECIBIDO_VUELTO: 'Recibido y vuelto', VEHICULO: 'Vehículo equivocado', OTRO: 'Otro error', ELIMINAR: 'Eliminación' };
     const estado = { APLICADA: 'aplicada', PENDIENTE: 'pendiente de revisión', RECHAZADA: 'rechazada' }[c.estado];
     await publishAutomaticNote(m, {
       sourceKey: `correccion:${c.id}`, origin: 'Corrección de registro', sourceType: 'TICKET', sourceId: c.registrationId ?? c.paseId ?? c.id,

@@ -98,6 +98,16 @@ cargarlas). Turnos, sueldos y tarifas guardados vuelven tal como estaban.
   leyenda fiscal.
 - El asistente recibe la modalidad; en una playa gratuita no ofrece caja, importes ni cierres de turno.
 
+## Clientes frecuentes y panel
+
+La entrada de una playa gratuita pide apellido, DNI y modelo en vez de WhatsApp. `GET
+/tickets/registrations/frequent` busca también por DNI, devuelve `documentoCustomer` (el último
+cargado) y cuenta como identificado a quien dejó su DNI, igual que a quien dejó su teléfono; el
+diálogo de entrada lo precarga en el campo DNI. El Panel de una playa gratuita es el mismo panel con el
+movimiento en lugar de lo cobrado (ver docs/panel.md). Mientras la playa sea gratuita, la interfaz no
+muestra importes tampoco de estadías anteriores al cambio (Últimos movimientos, la última salida y el
+historial de movimientos).
+
 ## Planilla de vehículos
 
 `GET /tickets/registrations/planilla?desde&hasta&estado=TODAS|ENTRADAS|SALIDAS|PRESENTES&operador&tipo&q&page&limit`
