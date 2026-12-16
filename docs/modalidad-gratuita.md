@@ -106,7 +106,14 @@ cargado) y cuenta como identificado a quien dejó su DNI, igual que a quien dej�
 diálogo de entrada lo precarga en el campo DNI. El Panel de una playa gratuita es el mismo panel con el
 movimiento en lugar de lo cobrado (ver docs/panel.md). Mientras la playa sea gratuita, la interfaz no
 muestra importes tampoco de estadías anteriores al cambio (Últimos movimientos, la última salida y el
-historial de movimientos).
+historial de movimientos, con su detalle: sin precio, cobros ni ajustes).
+
+«Corregir registro» ofrece solo Patente, Tipo de vehículo y Eliminar, sin el importe en el
+encabezado ni en las ayudas. Del lado del servidor, una estadía gratuita (o de una playa que hoy es
+gratuita) arma el resumen de la corrección sin hablar de importes, cobros ni comprobantes
+(`CorreccionesService.sinPlata`). Sin conexión, la entrada lleva apellido, DNI y modelo, escritos a
+mano y opcionales (sin patente, el apellido es obligatorio); la copia local trae esos datos de los
+vehículos que ya estaban adentro.
 
 ## Planilla de vehículos
 
@@ -114,7 +121,9 @@ historial de movimientos).
 (solo administración, `/admin/vehiculos` en el frontend): entradas, salidas y vehículos adentro con
 permanencia (hasta ahora para los que siguen adentro) y operador de cada movimiento, sin importes,
 con exportación a Excel. El `resumen` trae entradas, salidas, presentes y `permanenciaMediana`
-(mediana en minutos de las salidas del rango, `null` si no hubo). Sirve en ambas modalidades.
+(mediana en minutos de las salidas del rango, `null` si no hubo). Sirve en ambas modalidades. `q`
+busca por patente, código de tarjeta, apellido y DNI (con o sin puntos); la pantalla dice «Patente o
+apellido», y «Patente, apellido o DNI» en la playa gratuita (las tarjetas ya no se ofrecen).
 La pantalla comparte sus piezas visuales con Frecuentes (`src/components/planilla/planilla-ui.tsx`
 del frontend) para que las dos planillas se vean igual.
 

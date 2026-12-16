@@ -171,9 +171,12 @@ test('apertura, anticipo, descuento, pago parcial y mixto conservan hora y se co
   const opening=operation('SHIFT_OPEN',shiftId,{cajaId:caja.id,fondoInicial:100,cambioAgregado:0,motivoApertura:'Fondo recibido'},{cashSessionId});
   await offline.synchronize(opening); await offline.synchronize(opening);
   session.shift={id:shiftId};
-  const id=uuid(), entry=operation('PLATE_ENTRY',id,{licensePlate:'OFFNEW',vehicleType:'AUTO',casilleroNumber:'4',lastNameCustomer:'Pérez'});
+  // Sin conexión también se cargan a mano el DNI y el modelo, opcionales como con conexión.
+  const id=uuid(), entry=operation('PLATE_ENTRY',id,{licensePlate:'OFFNEW',vehicleType:'AUTO',casilleroNumber:'4',lastNameCustomer:'Pérez',documentoCustomer:'30123456',modeloVehiculo:'Toyota Etios'});
   await offline.synchronize(entry);
-  await offline.synchronize({...entry,data:{vehicleType:'AUTO',casilleroNumber:'4',lastNameCustomer:'Pérez',licensePlate:'OFFNEW'}});
+  await offline.synchronize({...entry,data:{vehicleType:'AUTO',modeloVehiculo:'Toyota Etios',documentoCustomer:'30123456',casilleroNumber:'4',lastNameCustomer:'Pérez',licensePlate:'OFFNEW'}});
+  const conDatos=await ds.getRepository(Registration).findOneByOrFail({id});
+  assert.deepEqual([conDatos.lastNameCustomer,conDatos.documentoCustomer,conDatos.modeloVehiculo],['Pérez','30123456','Toyota Etios']);
   const advance=operation('ADVANCE',id,{advancePaidAmount:300,metodo:'CASH'},{expectedState:await expected(id)});
   await offline.synchronize(advance); await offline.synchronize(advance);
   await offline.synchronize(operation('DISCOUNT',id,{monto:100,motivo:'Acuerdo con cliente',expectedPrice:1000,expectedCollected:300},{expectedState:await expected(id)}));

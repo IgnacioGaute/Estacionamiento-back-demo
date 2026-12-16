@@ -51,9 +51,11 @@ export function ramasHistorial(rango: (expr: string) => string): string[] {
      LEFT JOIN LATERAL (SELECT SUM(total)::int AS importe, jsonb_object_agg(metodo, total) FILTER (WHERE total <> 0) AS medios FROM (
          SELECT m.metodo::text AS metodo, SUM(m.monto)::int AS total FROM movimientos m
            LEFT JOIN correcciones cc ON cc.id = m."correccionId" LEFT JOIN movimientos o ON o.id = cc."movimientoId"
-          WHERE m."ticketRegistrationId" = r.id AND (m.tipo = 'SALDO' OR (m.tipo = 'AJUSTE' AND (cc.tipo = 'VEHICULO' OR o.tipo = 'SALDO'
-            -- Una eliminación descuenta cada cobro con un ajuste que lo nombra («Elimina SALDO <id>»).
-            OR (cc.tipo = 'ELIMINAR' AND m.referencia LIKE 'Elimina SALDO %'))))
+          -- TIPO_VEHICULO: la diferencia de tarifa al corregir el tipo es parte de lo cobrado al salir.
+          WHERE m."ticketRegistrationId" = r.id AND (m.tipo = 'SALDO' OR (m.tipo = 'AJUSTE' AND (cc.tipo IN ('VEHICULO', 'TIPO_VEHICULO') OR o.tipo = 'SALDO'
+            -- Una eliminación descuenta cada cobro con un ajuste que lo nombra («Elimina SALDO <id>»),
+            -- y la diferencia de tarifa de una corrección del tipo («Elimina AJUSTE <id>»).
+            OR (cc.tipo = 'ELIMINAR' AND (m.referencia LIKE 'Elimina SALDO %' OR m.referencia LIKE 'Elimina AJUSTE %')))))
           GROUP BY m.metodo) x) pago ON true
      LEFT JOIN LATERAL (SELECT ${recibidoVigente('m', 'efectivoRecibido')} AS recibido, ${recibidoVigente('m', 'vuelto')} AS vuelto FROM movimientos m
          WHERE m."ticketRegistrationId" = r.id AND m.tipo = 'SALDO' AND m.metodo = 'CASH' AND m.monto > 0 ORDER BY m.sequence DESC LIMIT 1) rv ON true

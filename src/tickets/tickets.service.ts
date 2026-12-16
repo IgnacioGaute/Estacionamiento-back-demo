@@ -1633,9 +1633,7 @@ async removePriceBracket(id: string) {
       if (dto.vehicleType && dto.vehicleType !== tipoAnterior) {
         await this.assertVehicleType(dto.vehicleType, manager);
         if (registration.pricingSnapshot) {
-          await manager.query('SELECT pg_advisory_xact_lock_shared(718903)');
-          const brackets = operationContext.getStore()?.snapshot.pricing?.brackets.filter(b => b.vehicleType === dto.vehicleType) ?? await manager.getRepository(TicketPriceBracket).find({ where: { vehicleType: dto.vehicleType as any } });
-          const snapshot: PricingSnapshot = { ...registration.pricingSnapshot, brackets };
+          const snapshot = await this.snapshotDeTipo(registration.pricingSnapshot, dto.vehicleType, manager);
           // Que el tipo nuevo tenga precio, con la misma regla que al entrar (capturePricing).
           assertPricingCoverage(snapshot, dto.vehicleType, resolveDayType(snapshot.schedule, dayjs(operationNow()).tz('America/Argentina/Buenos_Aires').hour()));
           if (snapshot.schedule.pricingDayTypeBasis === 'EXIT' || snapshot.schedule.pricingOptions?.crossing.enabled) {
@@ -2088,6 +2086,31 @@ async removePriceBracket(id: string) {
     return this.priceRegistration(registration, manager, salida);
   }
 
+  // La copia de tarifas de una estadía pasada a otro tipo: las tarifas vigentes de ese tipo, con el
+  // horario y las opciones que tenía al entrar (la copia guarda las de un solo tipo). `bloquear`: el
+  // bloqueo compartido de tarifas, como al capturarlas; quien ya tiene el de caja no lo toma (va
+  // siempre antes que el de caja) y una sola consulta ve las tarifas enteras, de antes o de después
+  // de un cambio.
+  private async snapshotDeTipo(base: PricingSnapshot, tipo: string, manager: EntityManager, bloquear = true): Promise<PricingSnapshot> {
+    if (bloquear) await manager.query('SELECT pg_advisory_xact_lock_shared(718903)');
+    const brackets = operationContext.getStore()?.snapshot.pricing?.brackets.filter(b => b.vehicleType === tipo) ?? await manager.getRepository(TicketPriceBracket).find({ where: { vehicleType: tipo as any } });
+    return { ...base, brackets };
+  }
+
+  /**
+   * Lo que costaba una estadía ya salida con otro tipo de vehículo, de la entrada a la salida
+   * registrada (corrección del tipo en Movimientos): como al corregir el tipo en el cobro, con las
+   * tarifas vigentes de ese tipo y sus descuentos. Devuelve también la copia de tarifas, que se
+   * guarda con el tipo. Sin tarifa para ese tipo, NotFoundException (o BadRequestException por la
+   * configuración de tarifas), como al cobrar. Corre dentro de una corrección, con el bloqueo de
+   * caja tomado: sin el de tarifas.
+   */
+  async precioConOtroTipo(registration: TicketRegistration, tipo: string, salida: Date, manager: EntityManager) {
+    const snapshot = await this.snapshotDeTipo(registration.pricingSnapshot!, tipo, manager, false);
+    const conTipo = Object.assign(Object.create(Object.getPrototypeOf(registration)), registration, { vehicleType: tipo, pricingSnapshot: snapshot }) as TicketRegistration;
+    return { ...(await this.priceRegistration(conTipo, manager, salida)), snapshot };
+  }
+
   /**
    * Registra la salida de una estadía que ya quedó paga, dentro de la transacción de una corrección
    * de vehículo equivocado: el mismo cierre de siempre (sin cobro), a la hora en que de verdad salió
@@ -2280,10 +2303,14 @@ async removePriceBracket(id: string) {
     if (filtros.tipo?.trim()) qb.andWhere('COALESCE(r.vehicleType, t.vehicleType) = :tipo', { tipo: filtros.tipo.trim() });
     const q = filtros.q?.trim() ?? '';
     if (q.length >= 2) {
-      qb.andWhere(new Brackets(b => b
-        .where('r.licensePlateSearch ILIKE :plate', { plate: `%${toSearchKey(normalizePlate(q))}%` })
-        .orWhere('COALESCE(r.codeBarTicket, t.codeBar) ILIKE :raw', { raw: `%${q}%` })
-        .orWhere('r.lastNameCustomer ILIKE :raw', { raw: `%${q}%` })));
+      // El DNI se guarda sin puntos (la playa gratuita lo pide en lugar del teléfono).
+      const dni = q.replace(/[\s.-]/g, '');
+      qb.andWhere(new Brackets(b => {
+        b.where('r.licensePlateSearch ILIKE :plate', { plate: `%${toSearchKey(normalizePlate(q))}%` })
+          .orWhere('COALESCE(r.codeBarTicket, t.codeBar) ILIKE :raw', { raw: `%${q}%` })
+          .orWhere('r.lastNameCustomer ILIKE :raw', { raw: `%${q}%` });
+        if (/^\d{2,}$/.test(dni)) b.orWhere('r.documentoCustomer LIKE :dni', { dni: `%${dni}%` });
+      }));
     }
     const total = await qb.getCount();
     const permanencia = `FLOOR(EXTRACT(EPOCH FROM (COALESCE(r."departureDay" + r."departureTime", (now() AT TIME ZONE 'America/Argentina/Buenos_Aires')) - (r."entryDay" + COALESCE(r."entryTime", '00:00'::time)))) / 60)`;

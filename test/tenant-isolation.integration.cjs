@@ -1431,6 +1431,13 @@ test('frecuentes: la búsqueda filtra visitas y contactos por coincidencia real'
   const porDni = await search('3012345');
   assert.deepEqual(plates(porDni), ['DN135EF']);
   assert.equal(porDni.data[0].documentoCustomer, '30123456');
+  // La planilla de vehículos también encuentra por DNI, escrito con o sin puntos.
+  const planilla = async (q) => (await request(app.getHttpServer())
+    .get('/tickets/registrations/planilla').query({ desde: '2026-10-07', hasta: '2026-10-07', q })
+    .set('Authorization', 'Bearer ' + token(adminB)).set('X-Playa-Id', scope.playaId)
+    .expect(200)).body.data.map(row => row.vehiculo);
+  assert.deepEqual(await planilla('30.123.456'), ['DN135EF']);
+  assert.deepEqual(await planilla('Rossi'), ['DN135EF']);
   assert.deepEqual(plates(await search('%')), []);
   assert.deepEqual(plates(await search('_')), []);
   const page = await search('garcía', 1);

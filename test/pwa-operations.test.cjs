@@ -56,6 +56,13 @@ test('operación completa en navegador sin red, persistencia y pantalla móvil',
       try{apply('CLOSE',card,{closeType:'PAYMENT',metodo:'CASH',expectedPrice:1000,expectedCollected:0,efectivoRecibido:500});}catch{insuficiente=true;}
       try{apply('CLOSE',card,{closeType:'PAYMENT',metodo:'TRANSFER',expectedPrice:1000,expectedCollected:0,efectivoRecibido:1000});}catch{sinEfectivo=true;}
       assert(insuficiente && sinEfectivo && JSON.stringify(s)===sinCambios,'Aceptó un efectivo recibido inválido');
+      // Playa gratuita sin conexión: apellido, DNI y modelo a mano y opcionales; el DNI, con las reglas del servidor.
+      const libre={...structuredClone(s),modalidad:'GRATUITO',pricing:null,vehicles:[],pending:[]};
+      const conDni=applyOperation(libre,makeOperation(libre,'PLATE_ENTRY',crypto.randomUUID(),{licensePlate:'DN123AA',vehicleType:'AUTO',lastNameCustomer:'Rossi',documentoCustomer:'30123456',modeloVehiculo:'Toyota Etios'})).vehicles[0];
+      assert(conDni.documentoCustomer==='30123456' && conDni.modeloVehiculo==='Toyota Etios' && conDni.lastNameCustomer==='Rossi','Faltan el DNI o el modelo');
+      assert(applyOperation(libre,makeOperation(libre,'PLATE_ENTRY',crypto.randomUUID(),{licensePlate:'SOLO1',vehicleType:'AUTO'})).vehicles[0].plate==='SOLO1','Los datos del cliente son opcionales');
+      let dniInvalido='';try{applyOperation(libre,makeOperation(libre,'PLATE_ENTRY',crypto.randomUUID(),{licensePlate:'DN124AA',vehicleType:'AUTO',documentoCustomer:'123'}));}catch(e){dniInvalido=e.message;}
+      assert(dniInvalido==='Ingresá el DNI con 6 a 9 números.','Aceptó un DNI inválido');
       const vault=await import('/offline-vault.js');
       await vault.saveOperations(s,'offline-operations-test-password');await vault.rememberDeviceAccess('offline-operations-test-password');
       window.fixture=s;
@@ -77,10 +84,17 @@ test('operación completa en navegador sin red, persistencia y pantalla móvil',
     await page.screenshot({path:path.resolve('.tmp/offline-operations-390.png'),fullPage:true});
     await page.evaluate(()=>document.querySelector('dialog[open]').close());
     await page.select('#entry-mode','NAME');
+    // Sin patente se esconde el campo y su rótulo.
+    assert.deepEqual(await page.evaluate(()=>[document.querySelector('#plate').hidden,document.querySelector('label[for="plate"]').hidden]),[true,true]);
     await page.click('#entry button');await page.waitForSelector('dialog[open] #operation-lastNameCustomer');
+    // Playa con cobro: el contacto es el teléfono, como con conexión; el modelo es opcional y va a mano.
+    assert.equal(await page.$('#operation-documentoCustomer'),null);
     await page.type('#operation-lastNameCustomer','Rodríguez');
+    await page.type('#operation-modeloVehiculo','  Fiat   Cronos ');
     await page.click('dialog[open] button[type=submit]');
     await page.waitForFunction(()=>document.querySelector('#rows').textContent.includes('Rodríguez'));
+    const conModelo=await page.evaluate(async()=>{const vault=await import('/offline-vault.js');return (await vault.openOperations('offline-operations-test-password')).state.vehicles.find(v=>v.lastNameCustomer==='Rodríguez');});
+    assert.equal(conModelo.modeloVehiculo,'Fiat Cronos');
     await page.reload();await page.waitForFunction(()=>document.querySelector('#rows').textContent.includes('Rodríguez'));
     // Salida en efectivo sin conexión: no arranca con un medio elegido; con cuánto pagó es opcional
     // (para calcular el vuelto), pero si se indica no guarda lo que no alcanza, y muestra el vuelto

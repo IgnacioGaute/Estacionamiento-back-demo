@@ -291,21 +291,77 @@ test('patente: se corrige en una salida registrada sin recalcular la tarifa y si
   await assert.rejects(corregir(beto, adentro.id, { tipo: 'IDENTIFICACION', patente: 'XX999XX' }), codigo('USAR_CORREGIR_ESTADIA'));
 });
 
-test('tipo de vehículo: se corrige en una salida registrada sin recalcular lo cobrado', async () => {
+test('tipo de vehículo: el importe pasa a la tarifa del tipo nuevo y la diferencia entra a la caja; si baja lo cobrado, la revisa administración', async () => {
   const c = await cobrar(ana);
   const adentro = await entrar(beto, 10);
-  const antes = { esperado: await esperado(ana), caja: await cajaHoy(), movs: await repo(Movimiento).count() };
   await assert.rejects(corregir(ana, c.id, { tipo: 'TIPO_VEHICULO', vehicleType: 'AUTO' }), codigo('SIN_CAMBIOS'));
   await assert.rejects(corregir(ana, c.id, { tipo: 'TIPO_VEHICULO', vehicleType: 'NOEXISTE' }), codigo('TIPO_INVALIDO'));
+  // Sin tarifa para el tipo nuevo no hay importe que calcular.
+  await assert.rejects(corregir(ana, c.id, { tipo: 'TIPO_VEHICULO', vehicleType: 'CAMIONETA' }), codigo('TIPO_SIN_TARIFA'));
+  await como(admin, async () => {
+    await tickets.createPriceBracket({ vehicleType: 'CAMIONETA', label: 'Hora', uptoMinutes: 60, price: 1500 });
+    await tickets.createPriceBracket({ vehicleType: 'CAMIONETA', label: 'Extra', price: 1500, recurringUnitMinutes: 60, recurringPriceMode: 'FIXED' });
+  });
+  const antes = { esperado: await esperado(ana), caja: await cajaHoy() };
+  const salida = async () => (await como(admin, () => historial.listar({ tipo: 'SALIDA' }, { page: 1, limit: 100 }, actor(admin)))).data.find(s => s.registrationId === c.id);
+
   const ok = await corregir(ana, c.id, { tipo: 'TIPO_VEHICULO', vehicleType: 'CAMIONETA' });
-  assert.equal(ok.estado, 'APLICADA');
-  assert.deepEqual([ok.antes, ok.despues], [{ vehicleType: 'AUTO' }, { vehicleType: 'CAMIONETA' }]);
-  assert.ok(ok.efecto.lineas.includes('Después: Camioneta.'));
+  assert.equal(ok.estado, 'APLICADA', JSON.stringify(ok.efecto));
+  assert.deepEqual([ok.antes, ok.despues], [{ vehicleType: 'AUTO', precio: 1000 }, { vehicleType: 'CAMIONETA', precio: 1500, diferencia: 500, medio: 'CASH' }]);
+  for (const linea of ['Después: Camioneta · $1.500, con su tarifa actual.', 'La diferencia de $500 se suma a lo cobrado, en efectivo.', 'El efectivo esperado de la caja sube $500.'])
+    assert.ok(ok.efecto.lineas.includes(linea), ok.efecto.lineas.join(' | '));
   const r = await repo(Registration).findOneBy({ id: c.id });
-  assert.deepEqual([r.vehicleType, r.price], ['CAMIONETA', 1000]);
-  assert.deepEqual({ esperado: await esperado(ana), caja: await cajaHoy(), movs: await repo(Movimiento).count() }, antes);
-  // La que sigue adentro se corrige desde el cobro, que sí pasa a la tarifa del tipo nuevo.
+  assert.deepEqual([r.vehicleType, r.price, r.pricingSnapshot.brackets.every(b => b.vehicleType === 'CAMIONETA')], ['CAMIONETA', 1500, true]);
+  const ajuste = await repo(Movimiento).findOneBy({ correccionId: ok.id });
+  assert.deepEqual([ajuste.tipo, ajuste.metodo, ajuste.monto], ['AJUSTE', 'CASH', 500]);
+  assert.equal(await tickets.collectedAmount(r), 1500);
+  assert.deepEqual({ esperado: await esperado(ana), caja: await cajaHoy() }, { esperado: antes.esperado + 500, caja: antes.caja + 500 });
+  assert.equal((await salida()).importe, 1500, 'el historial muestra la salida con el importe corregido');
+  assert.equal((await detalle(ana, c.id)).precio, 1500);
+
+  // Volver a Auto baja lo cobrado: el operador la deja para administración, y no cambia nada hasta que la aplica.
+  const baja = await corregir(ana, c.id, { tipo: 'TIPO_VEHICULO', vehicleType: 'AUTO' });
+  assert.equal(baja.estado, 'PENDIENTE');
+  assert.match(baja.efecto.lineas.join(' '), /Baja lo cobrado: la revisa administración/);
+  assert.equal((await repo(Registration).findOneBy({ id: c.id })).price, 1500);
+  const aplicada = await como(admin, () => correcciones.resolver(baja.id, { accion: 'APLICAR', resolucion: 'Era un auto' }, actor(admin)));
+  assert.equal(aplicada.estado, 'APLICADA');
+  assert.deepEqual([(await repo(Registration).findOneBy({ id: c.id })).price, (await salida()).importe], [1000, 1000]);
+  assert.deepEqual({ esperado: await esperado(ana), caja: await cajaHoy() }, antes);
+
+  // La que sigue adentro se corrige desde el cobro, que también pasa a la tarifa del tipo nuevo.
   await assert.rejects(corregir(beto, adentro.id, { tipo: 'TIPO_VEHICULO', vehicleType: 'CAMIONETA' }), codigo('USAR_CORREGIR_ESTADIA'));
+});
+
+test('tipo de vehículo: al eliminar la estadía también se descuenta la diferencia; cobrada por Mercado Pago, cambia solo el tipo', async () => {
+  // Antes de cobrar: eliminar la estadía entera descuenta el cobro y la diferencia de tarifa.
+  const antes = { esperado: await esperado(ana), caja: await cajaHoy() };
+  const c = await cobrar(ana);
+  assert.equal((await corregir(ana, c.id, { tipo: 'TIPO_VEHICULO', vehicleType: 'CAMIONETA' })).estado, 'APLICADA');
+  assert.deepEqual({ esperado: await esperado(ana), caja: await cajaHoy() }, { esperado: antes.esperado + 1500, caja: antes.caja + 1500 });
+  const eliminada = await corregir(admin, c.id, { tipo: 'ELIMINAR', alcance: 'TODO' });
+  assert.equal(eliminada.estado, 'APLICADA', JSON.stringify(eliminada.efecto));
+  assert.equal(await tickets.collectedAmount(await repo(Registration).findOneBy({ id: c.id })), 0);
+  const enHistorial = (await como(admin, () => historial.listar({ tipo: 'SALIDA' }, { page: 1, limit: 100 }, actor(admin)))).data.find(s => s.registrationId === c.id);
+  assert.equal(enHistorial.importe, 0);
+  assert.deepEqual({ esperado: await esperado(ana), caja: await cajaHoy() }, antes);
+
+  // Solo la salida: vuelve adentro como camioneta, sin lo cobrado ni la diferencia, y se cobra con esa tarifa.
+  const s = await cobrar(ana);
+  assert.equal((await corregir(ana, s.id, { tipo: 'TIPO_VEHICULO', vehicleType: 'CAMIONETA' })).estado, 'APLICADA');
+  assert.equal((await corregir(admin, s.id, { tipo: 'ELIMINAR', alcance: 'SALIDA' })).estado, 'APLICADA');
+  assert.deepEqual({ esperado: await esperado(ana), caja: await cajaHoy() }, antes);
+  const deNuevo = await como(ana, () => tickets.getCloseSummary(s.id));
+  assert.deepEqual([deNuevo.registration.vehicleType, deNuevo.previewBracket.price, deNuevo.totalCollectedSoFar], ['CAMIONETA', 1500, 0]);
+
+  // Mercado Pago confirmó lo que se cobró: la diferencia no pasó por la cuenta.
+  const qr = await cobrar(ana);
+  await ds.query(`UPDATE movimientos SET metodo = 'MERCADOPAGO' WHERE id = $1`, [qr.mov]);
+  const soloTipo = await corregir(ana, qr.id, { tipo: 'TIPO_VEHICULO', vehicleType: 'CAMIONETA' });
+  assert.equal(soloTipo.estado, 'APLICADA');
+  assert.match(soloTipo.efecto.lineas.join(' '), /Se cobró por Mercado Pago: el importe no se recalcula/);
+  const rq = await repo(Registration).findOneBy({ id: qr.id });
+  assert.deepEqual([rq.vehicleType, rq.price, await repo(Movimiento).countBy({ correccionId: soloTipo.id })], ['CAMIONETA', 1000, 0]);
 });
 
 test('vehículo equivocado: el cobro pasa al que salió, el otro vuelve adentro y la caja no cambia; si no cierra, queda para revisión', async () => {

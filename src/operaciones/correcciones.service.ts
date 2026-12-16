@@ -19,7 +19,8 @@ import { normalizePlate, toSearchKey } from 'src/tickets/utils/license-plate.uti
 import { Turno } from 'src/turnos/entities/turno.entity';
 import { CashSession } from 'src/turnos/entities/cash-session.entity';
 import { rolloverShifts } from 'src/turnos/turno-book';
-import { esGratuita } from 'src/tenancy/modalidad';
+import { esGratuita, leerModalidad } from 'src/tenancy/modalidad';
+import { tenantContext } from 'src/tenancy/tenant-context';
 import { Correccion, EstadoCorreccion, TipoCorreccion } from './entities/correccion.entity';
 import { CorreccionDto, ResolverCorreccionDto } from './dto/correccion.dto';
 
@@ -285,11 +286,7 @@ export class CorreccionesService {
           `Antes: ${MEDIO[mov.metodo]}.`,
           `Después: ${d.metodo === 'CASH' ? 'efectivo' : evidencia === 'MERCADOPAGO' ? 'transferencia verificada en Mercado Pago' : evidencia === 'ADMINISTRACION' ? 'transferencia, aprobada por administración' : 'transferencia (falta verificarla)'}.`,
           `El total cobrado sigue siendo ${pesos(cobrado)}.`,
-          ...(efectivo === 0 ? [] : permiso.posteriorAlCierre && permiso.sinContar
-            ? ['La caja de ese turno se cerró sola a las 00:00, sin contar: quien la abra cuenta lo que hay y esta corrección explica la diferencia. El ajuste va a la planilla de hoy.']
-            : permiso.posteriorAlCierre
-            ? ['La caja de ese turno ya se contó: su arqueo no cambia. El ajuste va a la planilla de hoy y queda vinculado a ese cierre.']
-            : [`El efectivo esperado de la caja ${efectivo < 0 ? 'baja' : 'sube'} ${pesos(Math.abs(efectivo))}.`])];
+          ...this.lineasCaja(efectivo, permiso)];
         return { ...base, movimientoId: mov.id, permiso, efectivo, digital: -efectivo, bloqueo, revision,
           antes: { metodo: mov.metodo, importe: mov.monto, referencia: mov.referencia },
           despues: { metodo: d.metodo, importe, ...(d.operacionId ? { operacionId: d.operacionId } : {}) }, lineas,
@@ -333,31 +330,15 @@ export class CorreccionesService {
         return { ...base, permiso, revision: permiso.revision,
           antes: { patente: r.licensePlateOriginal, noPlate: r.noPlate }, despues: { patente: original },
           lineas: [`Antes: ${r.licensePlateOriginal || 'sin patente'}.`, `Después: ${original}.`,
-            'No cambia el importe ni la tarifa: se cobró lo que correspondía a esa estadía.', 'Los comprobantes muestran la patente corregida.'],
+            // Gratuita: sin importes ni comprobantes de los que hablar.
+            ...(await this.sinPlata(m, r) ? [] : ['No cambia el importe ni la tarifa: se cobró lo que correspondía a esa estadía.', 'Los comprobantes muestran la patente corregida.'])],
           aplicar: async (_c, tx) => {
             await tx.getRepository(TicketRegistration).update(r.id, { licensePlateOriginal: original, licensePlateNormalized: normalizada,
               licensePlateSearch: toSearchKey(normalizada), noPlate: false });
           } };
       }
-      case 'TIPO_VEHICULO': {
-        // Como la patente: una salida ya registrada, sin recalcular lo cobrado. La que sigue adentro se
-        // corrige desde el cobro, que sí pasa a la tarifa del tipo nuevo (corregirDatosEstadia).
-        if (!r.departureTime) throw new BadRequestException({ code: 'USAR_CORREGIR_ESTADIA', message: 'La estadía sigue adentro: corregila desde Cobrar salida → Corregir.' });
-        const tipos = m.getRepository(VehicleTypeEntity);
-        const actual = r.vehicleType ?? r.ticket?.vehicleType ?? null;
-        const nuevo = d.vehicleType ? await tipos.findOneBy({ code: d.vehicleType, enabled: true }) : null;
-        if (!nuevo) throw new BadRequestException({ code: 'TIPO_INVALIDO', message: 'Elegí un tipo de vehículo habilitado.' });
-        if (nuevo.code === actual) throw new BadRequestException({ code: 'SIN_CAMBIOS', message: 'Es el mismo tipo que figura.' });
-        const anterior = actual ? (await tipos.findOneBy({ code: actual }))?.name ?? actual : 'sin tipo';
-        const permiso = await this.permiso(m, await this.opDeSalida(m, r), actor);
-        return { ...base, permiso, revision: permiso.revision,
-          antes: { vehicleType: actual }, despues: { vehicleType: nuevo.code },
-          lineas: [`Antes: ${anterior}.`, `Después: ${nuevo.name}.`,
-            'No cambia el importe ni la tarifa: se cobró con la tarifa del tipo que figuraba.'],
-          aplicar: async (_c, tx) => {
-            await tx.getRepository(TicketRegistration).update(r.id, { vehicleType: nuevo.code as TicketRegistration['vehicleType'] });
-          } };
-      }
+      case 'TIPO_VEHICULO':
+        return this.planTipoVehiculo(m, r, d, actor, base);
       case 'VEHICULO':
         return this.planVehiculo(m, r, d, actor, base);
       case 'ELIMINAR':
@@ -384,6 +365,118 @@ export class CorreccionesService {
       `Después: entregó ${pesos(nuevo.efectivoRecibido)} · vuelto ${pesos(nuevo.vuelto)}.`,
       `Es lo declarado: no cambia lo que entró a la caja (sigue ${pesos(aplicado)}).`,
       'Si el vuelto que se dio fue otro, la diferencia aparece al contar la caja.'];
+  }
+
+  // Una estadía sin plata que mostrar: ingresó gratis o su playa hoy es gratuita. Sus resúmenes no
+  // hablan de importes, cobros ni comprobantes.
+  private async sinPlata(m: EntityManager, r: TicketRegistration) {
+    if (esGratuita(r.modalidad)) return true;
+    const playaId = r.playaId ?? tenantContext.getStore()?.playaId;
+    return !!playaId && esGratuita(await leerModalidad(m, playaId));
+  }
+
+  // Cómo queda la caja de la operación con un cambio en el efectivo.
+  private lineasCaja(efectivo: number, permiso: Permiso) {
+    if (!efectivo) return [];
+    if (permiso.posteriorAlCierre && permiso.sinContar)
+      return ['La caja de ese turno se cerró sola a las 00:00, sin contar: quien la abra cuenta lo que hay y esta corrección explica la diferencia. El ajuste va a la planilla de hoy.'];
+    if (permiso.posteriorAlCierre) return ['La caja de ese turno ya se contó: su arqueo no cambia. El ajuste va a la planilla de hoy y queda vinculado a ese cierre.'];
+    return [`El efectivo esperado de la caja ${efectivo < 0 ? 'baja' : 'sube'} ${pesos(Math.abs(efectivo))}.`];
+  }
+
+  // Lo vigente de un cobro por medio, con sus correcciones de medio aplicadas. `mp`: una parte pasó
+  // a una transferencia que confirmó Mercado Pago.
+  private async netoDelCobro(m: EntityManager, mov: Movimiento) {
+    const ajustes: { metodo: string; total: string; mp: boolean }[] = await m.query(`SELECT a.metodo::text AS metodo, SUM(a.monto) AS total,
+        bool_or(a.referencia LIKE 'Transferencia MercadoPago %') AS mp
+      FROM movimientos a JOIN correcciones c ON c.id = a."correccionId"
+      WHERE c."movimientoId" = $1 AND c.tipo = 'MEDIO_PAGO' AND c.estado = 'APLICADA' GROUP BY a.metodo`, [mov.id]);
+    const neto: Record<string, number> = { [mov.metodo]: mov.monto };
+    for (const a of ajustes) neto[a.metodo] = (neto[a.metodo] ?? 0) + Number(a.total);
+    return { neto, mp: ajustes.some((a) => a.mp) };
+  }
+
+  // El tipo de vehículo de una salida ya registrada. El importe pasa a la tarifa del tipo nuevo (la
+  // vigente de ese tipo, de la entrada a la salida, como al corregirlo en el cobro) y la diferencia
+  // con lo que figuraba entra como un ajuste en el medio del último cobro: sube o baja lo cobrado y,
+  // en efectivo, lo esperado en la caja. Si baja lo cobrado la revisa administración, como pasar un
+  // efectivo a transferencia. Cambia solo el tipo cuando no hay importe que corregir: estadía o playa
+  // gratuita, registro sin tarifas guardadas, cortesía, o un cobro que confirmó Mercado Pago (entró
+  // lo que figura). La que sigue adentro se corrige desde el cobro (corregirDatosEstadia).
+  private async planTipoVehiculo(m: EntityManager, r: TicketRegistration, d: Datos, actor: Actor, base: Omit<Plan, 'permiso' | 'antes' | 'despues' | 'lineas'>): Promise<Plan> {
+    const salida = salidaDe(r);
+    if (!salida) throw new BadRequestException({ code: 'USAR_CORREGIR_ESTADIA', message: 'La estadía sigue adentro: corregila desde Cobrar salida → Corregir.' });
+    const tipos = m.getRepository(VehicleTypeEntity);
+    const actual = r.vehicleType ?? r.ticket?.vehicleType ?? null;
+    const nuevo = d.vehicleType ? await tipos.findOneBy({ code: d.vehicleType, enabled: true }) : null;
+    if (!nuevo) throw new BadRequestException({ code: 'TIPO_INVALIDO', message: 'Elegí un tipo de vehículo habilitado.' });
+    if (nuevo.code === actual) throw new BadRequestException({ code: 'SIN_CAMBIOS', message: 'Es el mismo tipo que figura.' });
+    const anterior = actual ? (await tipos.findOneBy({ code: actual }))?.name ?? actual : 'sin tipo';
+    const permiso = await this.permiso(m, await this.opDeSalida(m, r), actor);
+    const movs = await m.getRepository(Movimiento).find({ where: { ticketRegistration: { id: r.id } }, order: { sequence: 'ASC' } });
+
+    // El medio de la diferencia: el del último cobro que sigue siendo de la estadía, el vigente (si
+    // se repartió, el de más plata; efectivo si empatan). Sin cobros, efectivo.
+    let ultimo: Movimiento | null = null;
+    for (const mov of [...movs].reverse()) {
+      if (!['SALDO', 'ANTICIPO'].includes(mov.tipo) || !(mov.monto > 0)) continue;
+      if (await this.movidoPorVehiculo(m, mov, r.id) || await this.eliminadoElCobro(m, mov)) continue;
+      ultimo = mov;
+      break;
+    }
+    const vigente = ultimo ? await this.netoDelCobro(m, ultimo) : null;
+    const medio = (vigente && Object.entries(vigente.neto).filter(([, n]) => n > 0)
+      .sort(([a, x], [b, y]) => y - x || Number(b === 'CASH') - Number(a === 'CASH'))[0]?.[0]) || 'CASH';
+    const porMp = !!ultimo && medio !== 'CASH' && (confirmadoPorMp(ultimo) || !!vigente?.mp);
+    // Gratuita: cambia el tipo y nada más, sin hablar de importes.
+    const sinPlata = await this.sinPlata(m, r);
+    const sinImporte = sinPlata ? null
+      : !r.pricingSnapshot ? 'Es un registro anterior a las tarifas guardadas: el importe no se recalcula.'
+      : movs.some((x) => x.tipo === 'CORTESIA') ? 'Salió como cortesía: el importe no se recalcula.'
+      : porMp ? 'Se cobró por Mercado Pago: el importe no se recalcula, entró lo que figura.'
+      : null;
+    if (sinPlata || sinImporte) {
+      return { ...base, permiso, revision: permiso.revision,
+        antes: { vehicleType: actual }, despues: { vehicleType: nuevo.code },
+        lineas: [`Antes: ${anterior}.`, `Después: ${nuevo.name}.`, ...(sinImporte ? [sinImporte] : [])],
+        aplicar: async (_c, tx) => {
+          await tx.getRepository(TicketRegistration).update(r.id, { vehicleType: nuevo.code as TicketRegistration['vehicleType'] });
+        } };
+    }
+
+    let calculo: Awaited<ReturnType<TicketsService['precioConOtroTipo']>>;
+    try {
+      calculo = await this.tickets.precioConOtroTipo(r, nuevo.code, salida, m);
+    } catch (error) {
+      // Sin tarifa para ese tipo (selectBrackets: NotFoundException) o una configuración que no la cubre.
+      if (error instanceof BadRequestException || error instanceof NotFoundException)
+        throw new BadRequestException({ code: 'TIPO_SIN_TARIFA', message: `${nuevo.name} no tiene tarifa para esa estadía: cargala en Tarifas o elegí otro tipo.` });
+      throw error;
+    }
+    const precioAntes = Number(r.price ?? 0);
+    const diferencia = calculo.price - precioAntes;
+    const efectivo = medio === 'CASH' ? diferencia : 0;
+    const revision = permiso.revision ?? (diferencia < 0 && !esAdministracion(actor.rol)
+      ? 'Baja lo cobrado: la revisa administración. Mientras tanto la caja no cambia.' : null);
+    return { ...base, permiso, revision, efectivo, digital: diferencia - efectivo,
+      antes: { vehicleType: actual, precio: precioAntes },
+      despues: { vehicleType: nuevo.code, precio: calculo.price, diferencia, medio },
+      lineas: [`Antes: ${anterior} · ${pesos(precioAntes)}.`, `Después: ${nuevo.name} · ${pesos(calculo.price)}, con su tarifa actual.`,
+        diferencia === 0 ? 'Con ese tipo el importe es el mismo: lo cobrado no cambia.'
+          : `La diferencia de ${pesos(Math.abs(diferencia))} ${diferencia > 0 ? 'se suma a' : 'se descuenta de'} lo cobrado, en ${MEDIO[medio] ?? medio}.`,
+        ...this.lineasCaja(efectivo, permiso)],
+      aplicar: async (c, tx) => {
+        await tx.getRepository(TicketRegistration).update(r.id, { vehicleType: nuevo.code, pricingSnapshot: calculo.snapshot, price: calculo.price,
+          pricingBreakdown: calculo.breakdown, priceBracketLabel: calculo.label, priceBracketFallbackUsed: calculo.usedFallback,
+          appliedPricingDayType: calculo.ticketDayType === 'MIXED' ? null : calculo.ticketDayType } as never);
+        if (!diferencia) return;
+        // Posterior al cierre: el ajuste no entra a ningún turno (su caja ya se contó).
+        const turno = c.posteriorAlCierre ? null : c.imputadaTurnoId;
+        await this.movimientos.create({ ticketRegistrationId: r.id, monto: diferencia, metodo: medio as Movimiento['metodo'], tipo: 'AJUSTE',
+          motivo: `Corrección del tipo de vehículo: ${anterior} → ${nuevo.name}`, usuarioId: actor.usuarioId, correccionId: c.id, verificada: true,
+          nota: { sourceKey: `correccion:${c.id}`, context: `${anterior} → ${nuevo.name} · ${diferencia > 0 ? '+' : '−'}${pesos(Math.abs(diferencia))}` } }, tx, turno);
+        if (efectivo) await this.cajas.applyTicketPayment(hoy(), efectivo, tx, turno, actor.usuarioId, 'CORRECCION');
+      } };
   }
 
   private planOtro(d: Datos, base: Omit<Plan, 'antes' | 'despues' | 'lineas'>): Plan {
@@ -486,19 +579,20 @@ export class CorreccionesService {
     // estadía con «vehículo equivocado» ni los que una eliminación anterior ya descontó.
     const desde = alcance === 'SALIDA' ? salida.getTime() - 60_000 : -Infinity;
     const descontar: { mov: Movimiento; neto: Record<string, number> }[] = [];
+    // La diferencia de tarifa de una corrección del tipo es parte de lo cobrado al salir: se descuenta
+    // con la salida (en los dos alcances), una sola vez.
+    const deTipo = new Set((await m.query(`SELECT id FROM correcciones WHERE "registrationId" = $1 AND tipo = 'TIPO_VEHICULO' AND estado = 'APLICADA'`, [r.id]) as { id: string }[]).map((x) => x.id));
     for (const mov of movs) {
+      if (mov.tipo === 'AJUSTE' && mov.correccionId && deTipo.has(mov.correccionId)) {
+        if (!await this.eliminadoElCobro(m, mov)) descontar.push({ mov, neto: { [mov.metodo]: mov.monto } });
+        continue;
+      }
       if (!['SALDO', 'ANTICIPO'].includes(mov.tipo) || !(mov.monto > 0)) continue;
       if (alcance === 'SALIDA' && (mov.tipo !== 'SALDO' || new Date(mov.fechaHora).getTime() < desde)) continue;
       if (await this.movidoPorVehiculo(m, mov, r.id) || await this.eliminadoElCobro(m, mov)) continue;
-      // Lo vigente de ese cobro por medio, con sus correcciones de medio aplicadas.
-      const ajustes: { metodo: string; total: string; mp: boolean }[] = await m.query(`SELECT a.metodo::text AS metodo, SUM(a.monto) AS total,
-          bool_or(a.referencia LIKE 'Transferencia MercadoPago %') AS mp
-        FROM movimientos a JOIN correcciones c ON c.id = a."correccionId"
-        WHERE c."movimientoId" = $1 AND c.tipo = 'MEDIO_PAGO' AND c.estado = 'APLICADA' GROUP BY a.metodo`, [mov.id]);
-      const neto: Record<string, number> = { [mov.metodo]: mov.monto };
-      for (const a of ajustes) neto[a.metodo] = (neto[a.metodo] ?? 0) + Number(a.total);
+      const { neto, mp } = await this.netoDelCobro(m, mov);
       // Plata que Mercado Pago confirmó: está en la cuenta y una corrección no la devuelve.
-      if (confirmadoPorMp(mov) || ajustes.some((a) => a.mp)) bloqueos.push(`Un cobro de ${pesos(mov.monto)} lo confirmó Mercado Pago (QR o alias): devolvelo desde Mercado Pago y registralo aparte.`);
+      if (confirmadoPorMp(mov) || mp) bloqueos.push(`Un cobro de ${pesos(mov.monto)} lo confirmó Mercado Pago (QR o alias): devolvelo desde Mercado Pago y registralo aparte.`);
       if (await m.getRepository(Correccion).exists({ where: { movimientoId: mov.id, estado: 'PENDIENTE' } }))
         bloqueos.push(`Un cobro de ${pesos(mov.monto)} tiene una corrección esperando revisión: resolvela antes.`);
       descontar.push({ mov, neto });
@@ -515,12 +609,14 @@ export class CorreccionesService {
     const entrada = dayjs.tz(`${r.entryDay} ${r.entryTime}`, 'YYYY-MM-DD HH:mm:ss', TZ);
     const medios = Object.entries(porMedio).filter(([, n]) => n).map(([metodo, n]) => `${pesos(n)} en ${MEDIO[metodo] ?? metodo}`).join(' y ');
     const anticipos = movs.filter((x) => x.tipo === 'ANTICIPO').reduce((s, x) => s + x.monto, 0);
-    const caja = efectivo === 0 ? [] : permiso.posteriorAlCierre && permiso.sinContar
-      ? ['La caja de ese turno se cerró sola a las 00:00, sin contar: quien la abra cuenta lo que hay y esta corrección explica la diferencia. El ajuste va a la planilla de hoy.']
-      : permiso.posteriorAlCierre
-      ? ['La caja de ese turno ya se contó: su arqueo no cambia. El ajuste va a la planilla de hoy y queda vinculado a ese cierre.']
-      : [`El efectivo esperado de la caja baja ${pesos(-efectivo)}.`];
-    const lineas = alcance === 'SALIDA'
+    const caja = this.lineasCaja(efectivo, permiso);
+    // Gratuita y sin nada que descontar: qué se elimina, sin hablar de plata.
+    const sinPlata = !total && await this.sinPlata(m, r);
+    const lineas = sinPlata
+      ? alcance === 'SALIDA'
+        ? [`Se elimina la salida de las ${hora} de ${ident}.`, `${ident} vuelve a figurar adentro.`]
+        : [`Se elimina la estadía de ${ident}: entró el ${entrada.format('DD/MM')} a las ${entrada.format('HH:mm')} y salió a las ${hora}.`, 'Queda en el historial como eliminada.']
+      : alcance === 'SALIDA'
       ? [`Se elimina la salida de las ${hora} de ${ident}.`,
         `${ident} vuelve a figurar adentro${anticipos ? ` con su anticipo de ${pesos(anticipos)}` : ''}.`,
         total ? `Lo cobrado al salir se descuenta: ${medios}.` : 'No tuvo cobro al salir: la plata no cambia.', ...caja]

@@ -63,6 +63,8 @@ test('PWA operativa: entradas, salidas, persistencia offline, cifrado y reintent
     await page.waitForFunction(() => !document.querySelector('#rows button').disabled);
     await page.click('#rows button');
     await page.waitForFunction(() => !document.querySelector('#exit').hidden).catch(async e => { throw new Error(e.message + ': ' + await page.$eval('#status', el => el.textContent)); });
+    // El medio no viene elegido: el operador indica cómo le pagaron.
+    await page.select('#method', 'CASH');
     await page.click('#confirm-exit');
     await page.waitForFunction(() => document.querySelector('#pending').textContent.startsWith('2 '));
     assert.doesNotMatch(await page.$eval('#rows', el => el.textContent), /ABC123/);
@@ -193,8 +195,8 @@ test('PWA operativa: entradas, salidas, persistencia offline, cifrado y reintent
       await page.click('#rows button');
       await page.waitForFunction(() => !document.querySelector('#exit').hidden);
       assert.equal(await page.$eval('#payment-fields', el => el.hidden), true);
-      assert.match(await page.$eval('#amount', el => el.textContent), /Permanencia:.*Salida sin cobro/);
-      assert.doesNotMatch(await page.$eval('#amount', el => el.textContent), /\$/);
+      assert.match(await page.$eval('#amount', el => el.textContent), /Permanencia: \d+ min$/);
+      assert.doesNotMatch(await page.$eval('#amount', el => el.textContent), /\$|cobr/i);
       assert.equal(await page.$eval('#confirm-exit', el => el.textContent), 'Guardar salida pendiente');
       if (i === 0) {
         for (const [width, name] of [[390, 'mobile'], [1280, 'desktop']]) {
