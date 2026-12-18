@@ -21,6 +21,7 @@ import { MovimientosService } from 'src/movimientos/movimientos.service';
 import { TicketGateway } from './register-gateway';
 import { OfflineOperationDto, OfflineFinishDto } from './dto/offline.dto';
 import { Playa } from 'src/tenancy/entities/playa.entity';
+import { Empresa } from 'src/tenancy/entities/empresa.entity';
 import { User } from 'src/users/entities/user.entity';
 import { Turno } from 'src/turnos/entities/turno.entity';
 import { offlineSnapshotFingerprint } from './offline-snapshot';
@@ -61,7 +62,9 @@ export class OfflineService {
         vehicles.push({ id: r.id, modalidad: r.modalidad, plate: r.licensePlateOriginal || r.codeBarTicket || r.ticket?.codeBar || r.lastNameCustomer || 'Sin patente', vehicleType: r.vehicleType || r.ticket?.vehicleType, entry: dayjs.tz(`${r.entryDay} ${r.entryTime}`, TZ).toISOString(), pricing: vehiclePricing, collected: esGratuita(r.modalidad) ? 0 : await this.tickets.collectedAmount(r, manager), discount: Number(discount.total), entryMode: r.entryMode, noPlate: r.noPlate, lastNameCustomer: r.lastNameCustomer, phoneCustomer: r.phoneCustomer, documentoCustomer: r.documentoCustomer, modeloVehiculo: r.modeloVehiculo, casilleroNumber: r.casilleroNumber, expectedUptoMinutes: r.expectedUptoMinutes, expectedBracketLabel: r.expectedBracketLabel, eligible: esGratuita(r.modalidad) || !!vehiclePricing });
       }
       const playa = await manager.getRepository(Playa).findOneBy({ id: scope.playaId });
-      const business = { name: playa?.nombre, address: playa?.direccion };
+      // El teléfono de contacto de la empresa, como en los comprobantes con conexión.
+      const empresa = playa ? await manager.getRepository(Empresa).findOne({ where: { id: playa.empresaId }, select: { id: true, contactoTelefono: true } }) : null;
+      const business = { name: playa?.nombre, address: playa?.direccion, phone: empresa?.contactoTelefono?.trim() || null };
       const since = dayjs(now).tz(TZ).subtract(30, 'day').format('YYYY-MM-DD');
       const recentHourly = await manager.getRepository(TicketRegistration).find({
         where: { playaId: scope.playaId, departureDay: MoreThanOrEqual(since) }, relations: ['ticket'],

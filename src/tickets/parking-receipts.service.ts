@@ -8,6 +8,7 @@ import { randomBytes } from 'node:crypto';
 import { DataSource } from 'typeorm';
 import { tenantContext } from '../tenancy/tenant-context';
 import { Playa } from '../tenancy/entities/playa.entity';
+import { Empresa } from '../tenancy/entities/empresa.entity';
 import { ParkingReceipt } from './entities/parking-receipt.entity';
 import { TicketRegistration } from './entities/ticket-registration.entity';
 import { TicketRegistrationForDay } from './entities/ticket-registration-for-day.entity';
@@ -60,6 +61,11 @@ export class ParkingReceiptsService {
       const playa = await manager
         .getRepository(Playa)
         .findOneByOrFail({ id: scope.playaId });
+      // El teléfono de contacto que la plataforma cargó en la empresa: va en el comprobante para que
+      // el cliente pueda llamar sin buscarlo.
+      const empresa = await manager
+        .getRepository(Empresa)
+        .findOne({ where: { id: playa.empresaId }, select: { id: true, contactoTelefono: true } });
       const repository = manager.getRepository(ParkingReceipt);
       const where = { playaId: scope.playaId, registrationId, kind };
       // Serializa solicitudes repetidas sin generar enlaces distintos para el mismo evento.
@@ -84,6 +90,7 @@ export class ParkingReceiptsService {
               kind,
               parkingName: playa.nombre,
               address: playa.direccion,
+              contactPhone: empresa?.contactoTelefono?.trim() || null,
               plate:
                 registration?.licensePlateOriginal ||
                 registration?.vehiclePlateCustomer ||

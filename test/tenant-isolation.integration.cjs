@@ -823,12 +823,15 @@ test('comprobantes: permisos, aislamiento, entrega configurable y enlaces inmuta
   const operator = await ds.getRepository(User).save({ username: 'receiptOperator', email: 'receipt@example.test', firstName: 'Receipt', lastName: 'Operator', role: 'USER', empresaId: b.empresaId });
   await ds.getRepository(load('tenancy/entities/usuario-playa.entity', 'UsuarioPlaya')).save({ usuarioId: operator.id, playaId: b.playaId, rolPlaya: 'OPERADOR' });
   await http('patch', '/tickets/schedule-settings', operator).send({ receiptDelivery: settings }).expect(403);
+  // El teléfono de contacto que la plataforma cargó en la empresa va en el comprobante; lo lee el operador de la playa.
+  await ds.getRepository(Empresa).update(b.empresaId, { contactoTelefono: '341 555-1234' });
   const issued = await Promise.all([1, 2].map(() => http('post', path, operator).send({ kind: 'ENTRY' }).expect(201)));
   assert.equal(issued[0].body.token, issued[1].body.token);
   assert.match(issued[0].body.token, /^[a-f0-9]{64}$/);
   const entryUrl = '/public/parking-receipts/' + issued[0].body.token;
   const entry = await request(app.getHttpServer()).get(entryUrl).expect(200);
   assert.equal(entry.body.plate, 'ABC123');
+  assert.equal(entry.body.contactPhone, '341 555-1234');
   assert.equal(entry.body.total, null);
   assert.equal(entry.body.playaId, undefined);
   assert.equal(entry.body.registrationId, undefined);
@@ -844,7 +847,11 @@ test('comprobantes: permisos, aislamiento, entrega configurable y enlaces inmuta
     { playaId: b.playaId, ticketRegistration: { id: reg.id }, usuario: { id: adminB.id }, monto: -200, tipo: 'AJUSTE', metodo: 'CASH' },
     { playaId: b.playaId, ticketRegistration: { id: reg.id }, usuario: { id: adminB.id }, monto: 200, tipo: 'CORTESIA', metodo: 'CASH' },
   ]);
+  // Sin teléfono cargado no va; el comprobante ya emitido conserva el que tenía (se congela al emitirse).
+  await ds.getRepository(Empresa).update(b.empresaId, { contactoTelefono: null });
   const exit = await http('post', path).send({ kind: 'EXIT' }).expect(201);
+  assert.equal(exit.body.snapshot.contactPhone, null);
+  assert.equal((await request(app.getHttpServer()).get(entryUrl).expect(200)).body.contactPhone, '341 555-1234');
   assert.notEqual(exit.body.token, issued[0].body.token);
   assert.equal(exit.body.snapshot.total, 2500);
   assert.equal(exit.body.snapshot.collected, 2300);

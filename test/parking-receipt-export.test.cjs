@@ -18,7 +18,7 @@ test('exporta entrada y salida a PNG y PDF sin recortar textos largos', async ()
     const results = await page.evaluate(async () => {
       const results = [];
       for (const kind of ['ENTRY', 'EXIT']) {
-        const receipt = { kind, parkingName: 'Playa Colón con nombre largo '.repeat(4), address: 'Colón 4356', plate: 'A232NTM', vehicleType: 'AUTO', entryDay: '2026-09-23', entryTime: '11:18:00', departureDay: '2026-09-23', departureTime: '11:20:00', total: 1000, collected: 1000 };
+        const receipt = { kind, parkingName: 'Playa Colón con nombre largo '.repeat(4), address: 'Colón 4356', contactPhone: '341 555-1234', plate: 'A232NTM', vehicleType: 'AUTO', entryDay: '2026-09-23', entryTime: '11:18:00', departureDay: '2026-09-23', departureTime: '11:20:00', total: 1000, collected: 1000 };
         const png = await exports.receiptImage(receipt);
         const bitmap = await createImageBitmap(png);
         const pdf = await exports.receiptPdf(png);

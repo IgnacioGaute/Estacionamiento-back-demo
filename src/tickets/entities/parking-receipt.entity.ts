@@ -10,6 +10,9 @@ export interface ParkingReceiptSnapshot {
   kind: 'ENTRY' | 'EXIT';
   parkingName: string;
   address: string | null;
+  // El teléfono de contacto de la empresa (lo carga la plataforma): quien se fue llama sin buscarlo.
+  // Ausente en comprobantes anteriores.
+  contactPhone?: string | null;
   plate: string;
   vehicleType: string;
   entryDay: string | null;
