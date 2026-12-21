@@ -825,6 +825,18 @@ test('comprobantes: permisos, aislamiento, entrega configurable y enlaces inmuta
   await http('patch', '/tickets/schedule-settings', operator).send({ receiptDelivery: settings }).expect(403);
   // El teléfono de contacto que la plataforma cargó en la empresa va en el comprobante; lo lee el operador de la playa.
   await ds.getRepository(Empresa).update(b.empresaId, { contactoTelefono: '341 555-1234' });
+  // El texto del pie (el horario, por ejemplo) lo escribe el administrador; se guarda prolijo.
+  const horario = 'Lunes a jueves de 8:30 a 0:00\n\nViernes y sábado de 8:30 a 2:30';
+  await http('patch', '/tickets/schedule-settings').send({ receiptDelivery: { ...settings, note: '  Lunes a jueves  de 8:30 a 0:00 \r\n\r\n\r\n\tViernes y sábado de 8:30 a 2:30 ' } }).expect(200);
+  assert.equal((await http('get', '/tickets/schedule-settings').expect(200)).body.receiptDelivery.note, horario);
+  // Guardar solo los medios (una pantalla anterior) no lo borra.
+  await http('patch', '/tickets/schedule-settings').send({ receiptDelivery: settings }).expect(200);
+  assert.equal((await http('get', '/tickets/schedule-settings').expect(200)).body.receiptDelivery.note, horario);
+  const renglones = await http('patch', '/tickets/schedule-settings').send({ receiptDelivery: { ...settings, note: '1\n2\n3\n4\n5\n6\n7' } }).expect(400);
+  assert.equal(renglones.body.code, 'TEXTO_COMPROBANTE_LARGO');
+  await http('patch', '/tickets/schedule-settings').send({ receiptDelivery: { ...settings, note: 'x'.repeat(301) } }).expect(400);
+  await http('patch', '/tickets/schedule-settings').send({ receiptDelivery: { ...settings, note: 15 } }).expect(400);
+  assert.equal((await http('get', '/tickets/schedule-settings').expect(200)).body.receiptDelivery.note, horario);
   const issued = await Promise.all([1, 2].map(() => http('post', path, operator).send({ kind: 'ENTRY' }).expect(201)));
   assert.equal(issued[0].body.token, issued[1].body.token);
   assert.match(issued[0].body.token, /^[a-f0-9]{64}$/);
@@ -832,6 +844,7 @@ test('comprobantes: permisos, aislamiento, entrega configurable y enlaces inmuta
   const entry = await request(app.getHttpServer()).get(entryUrl).expect(200);
   assert.equal(entry.body.plate, 'ABC123');
   assert.equal(entry.body.contactPhone, '341 555-1234');
+  assert.equal(entry.body.note, horario);
   assert.equal(entry.body.total, null);
   assert.equal(entry.body.playaId, undefined);
   assert.equal(entry.body.registrationId, undefined);
@@ -849,8 +862,12 @@ test('comprobantes: permisos, aislamiento, entrega configurable y enlaces inmuta
   ]);
   // Sin teléfono cargado no va; el comprobante ya emitido conserva el que tenía (se congela al emitirse).
   await ds.getRepository(Empresa).update(b.empresaId, { contactoTelefono: null });
+  // Lo mismo con el texto del pie: vaciarlo no lo saca del comprobante de entrada ya entregado.
+  await http('patch', '/tickets/schedule-settings').send({ receiptDelivery: { ...settings, note: ' \n ' } }).expect(200);
+  assert.equal((await http('get', '/tickets/schedule-settings').expect(200)).body.receiptDelivery.note, null);
   const exit = await http('post', path).send({ kind: 'EXIT' }).expect(201);
   assert.equal(exit.body.snapshot.contactPhone, null);
+  assert.equal(exit.body.snapshot.note, null);
   assert.equal((await request(app.getHttpServer()).get(entryUrl).expect(200)).body.contactPhone, '341 555-1234');
   assert.notEqual(exit.body.token, issued[0].body.token);
   assert.equal(exit.body.snapshot.total, 2500);

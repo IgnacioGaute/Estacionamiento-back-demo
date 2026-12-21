@@ -42,7 +42,7 @@ test('PWA operativa: entradas, salidas, persistencia offline, cifrado y reintent
       await fetch('/api/private');
       const vault = await import('/offline-vault.js');
       const capturedAt = new Date().toISOString();
-      await vault.saveOperations({ version: 2, receiptDelivery: { print: true, qr: true, whatsapp: true }, business: { name: 'Playa prueba', address: 'Colón 123', phone: '341 555-1234' }, sessionId: crypto.randomUUID(), deviceId: crypto.randomUUID(), capturedAt, expiresAt: Date.now() + 86400000, vehicles: [], pending: [], types: [{ code: 'AUTO', name: 'Auto' }], pricing: { version: 1, capturedAt, schedule: { dayStartHour: 8, dayEndHour: 20, graceMinutes: 0, pricingDayTypeBasis: 'ENTRY' }, brackets: [{ id: 'one', vehicleType: 'AUTO', ticketDayType: null, label: 'Hasta una hora', uptoMinutes: null, price: 1000, recurringUnitMinutes: null }] } }, 'frase-local-segura-123');
+      await vault.saveOperations({ version: 2, receiptDelivery: { print: true, qr: true, whatsapp: true }, business: { name: 'Playa prueba', address: 'Colón 123', phone: '341 555-1234', note: 'Lunes a jueves de 8:30 a 0:00\nViernes y sábado de 8:30 a 2:30' }, sessionId: crypto.randomUUID(), deviceId: crypto.randomUUID(), capturedAt, expiresAt: Date.now() + 86400000, vehicles: [], pending: [], types: [{ code: 'AUTO', name: 'Auto' }], pricing: { version: 1, capturedAt, schedule: { dayStartHour: 8, dayEndHour: 20, graceMinutes: 0, pricingDayTypeBasis: 'ENTRY' }, brackets: [{ id: 'one', vehicleType: 'AUTO', ticketDayType: null, label: 'Hasta una hora', uptoMinutes: null, price: 1000, recurringUnitMinutes: null }] } }, 'frase-local-segura-123');
     });
     const cached = await page.evaluate(async () => { const paths = []; for (const name of await caches.keys()) for (const r of await (await caches.open(name)).keys()) paths.push(new URL(r.url).pathname); return paths; });
     assert.ok(cached.includes('/offline.html')); assert.ok(!cached.includes('/tickets')); assert.ok(!cached.includes('/api/private'));
@@ -75,6 +75,8 @@ test('PWA operativa: entradas, salidas, persistencia offline, cifrado y reintent
     assert.match(await page.$eval('#receipt-paper', el => el.textContent), /Playa prueba/);
     // El teléfono de contacto de la empresa, para llamar sin buscarlo.
     assert.match(await page.$eval('#receipt-paper', el => el.textContent), /Tel\. 341 555-1234/);
+    // El texto del pie, renglón por renglón, como en el comprobante con conexión.
+    assert.deepEqual(await page.$$eval('#receipt-paper .receipt-note', els => els.map(el => el.textContent)), ['Lunes a jueves de 8:30 a 0:00', 'Viernes y sábado de 8:30 a 2:30']);
     assert.match(await page.$eval('#receipt-paper', el => el.textContent), /pendiente de sincronización/);
     await page.emulateMediaType('print');
     assert.ok(await page.$eval('#receipt-paper', el => el.getBoundingClientRect().height > 0));

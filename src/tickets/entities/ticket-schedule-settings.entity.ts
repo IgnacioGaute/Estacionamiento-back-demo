@@ -21,7 +21,8 @@ export class TicketScheduleSettings {
   @Column('jsonb', { default: () => "'[]'::jsonb" })
   sueldosPorUsuario: { usuarioId: string; importe: number }[];
   @Column('jsonb', { default: () => `'{"whatsapp":false,"qr":false,"print":false,"paperWidth":80}'::jsonb` })
-  receiptDelivery: { whatsapp: boolean; qr: boolean; print: boolean; paperWidth: 58 | 80 };
+  // note: texto libre al pie de los comprobantes (el horario, por ejemplo). Ausente = sin texto.
+  receiptDelivery: { whatsapp: boolean; qr: boolean; print: boolean; paperWidth: 58 | 80; note?: string | null };
 
   @PrimaryGeneratedColumn('uuid')
   id: string;

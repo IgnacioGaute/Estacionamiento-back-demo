@@ -91,6 +91,7 @@ export class ParkingReceiptsService {
               parkingName: playa.nombre,
               address: playa.direccion,
               contactPhone: empresa?.contactoTelefono?.trim() || null,
+              note: receiptDelivery.note || null,
               plate:
                 registration?.licensePlateOriginal ||
                 registration?.vehiclePlateCustomer ||

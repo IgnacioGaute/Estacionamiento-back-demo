@@ -39,6 +39,7 @@ import { CorregirPaseDto, PasarAPaseDto } from './dto/corregir-pase.dto';
 import { DESDE_MAX_DIAS, inicioPase, PaseElegido } from './utils/pase';
 import { TicketScheduleSettings } from './entities/ticket-schedule-settings.entity';
 import { UpdateTicketScheduleDto } from './dto/update-ticket-schedule.dto';
+import { textoDelComprobante } from './dto/receipt-delivery.dto';
 import { MovimientosService } from 'src/movimientos/movimientos.service';
 import { MovimientoMetodo } from 'src/movimientos/entities/movimiento.entity';
 import { CreateRegistrationByPlateDto } from './dto/create-registration-by-plate.dto';
@@ -265,6 +266,12 @@ async removeTicketPrice(id: string) {
       const repository = manager.getRepository(TicketScheduleSettings);
       const [current] = await repository.find({ order: { updatedAt: 'DESC' }, take: 1 });
       const merged = { ...this.defaultTicketSchedule, ...current, ...dto };
+      // El texto del comprobante viaja con los medios de entrega; si quien guarda no lo manda
+      // (una pantalla anterior), se conserva el que había en lugar de borrarlo.
+      if (dto.receiptDelivery) {
+        const note = dto.receiptDelivery.note === undefined ? current?.receiptDelivery?.note : dto.receiptDelivery.note;
+        merged.receiptDelivery = { ...dto.receiptDelivery, note: textoDelComprobante(note) };
+      }
       if (dto.shiftsEnabled === false) merged.multipleShiftsEnabled = false;
       if (dto.sueldosPorUsuario != null) {
         const usuarios = await usuariosConSueldoConfigurable(manager);

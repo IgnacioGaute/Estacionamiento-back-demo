@@ -22,7 +22,9 @@ test('exporta entrada y salida a PNG y PDF sin recortar textos largos', async ()
         const png = await exports.receiptImage(receipt);
         const bitmap = await createImageBitmap(png);
         const pdf = await exports.receiptPdf(png);
-        results.push({ width: bitmap.width, height: bitmap.height, pngBytes: png.size, pdf: Array.from(new Uint8Array(await pdf.arrayBuffer())), name: exports.receiptFileName(receipt) });
+        // El texto del pie (el horario) suma sus renglones, también el vacío del medio.
+        const withNote = await createImageBitmap(await exports.receiptImage({ ...receipt, note: 'Lunes a jueves de 8:30 a 0:00\n\nViernes y sábado de 8:30 a 2:30' }));
+        results.push({ width: bitmap.width, height: bitmap.height, noteHeight: withNote.height, pngBytes: png.size, pdf: Array.from(new Uint8Array(await pdf.arrayBuffer())), name: exports.receiptFileName(receipt) });
       }
       return results;
     });
@@ -33,6 +35,7 @@ test('exporta entrada y salida a PNG y PDF sin recortar textos largos', async ()
       assert.ok(result.pngBytes > 1000);
       assert.ok(Math.abs(pdf.getPage(0).getHeight() - result.height * 288 / 720) < 0.01);
       assert.match(result.name, /^comprobante-(entrada|salida)-A232NTM-2026-09-23$/);
+      assert.ok(result.noteHeight >= result.height + 2 * 22 * 1.3 + 14);
     }
     assert.ok(results[1].height > results[0].height);
   } finally { await browser.close(); }

@@ -101,7 +101,7 @@ export class AssistantService {
       const functions = [
         { name: 'active_vehicles', description: 'Cantidad de estadías por hora activas y hasta 15 registros. Opcional buscar patente o ticket exactos.', parameters: { type: 'OBJECT', properties: { search: { type: 'STRING' } } } },
         { name: 'current_cash', description: 'Turno propio, caja física compartida, efectivo esperado total de esa caja y efectivo neto de operaciones propias.' },
-        { name: 'pricing_settings', description: 'Tarifas por duración, horarios, forma de cobro y configuración de entrega de comprobantes de esta playa: WhatsApp, QR, impresión y ancho de papel.' },
+        { name: 'pricing_settings', description: 'Tarifas por duración, horarios, forma de cobro y configuración de entrega de comprobantes de esta playa: WhatsApp, QR, impresión, ancho de papel y el texto al pie del comprobante (horario u otro aviso).' },
         { name: 'ticket_amount', description: 'Importe y desglose actual de un ingreso activo. Primero obtener su id mediante active_vehicles.', parameters: { type: 'OBJECT', properties: { id: { type: 'STRING' } }, required: ['id'] } },
         ...(s.role === 'ADMIN' ? [{ name: 'shift_history', description: 'Últimos cinco cierres de turno, sin totales de recaudación.' }] : []),
       ].filter(f => !esGratuita(s.modalidad) || ['active_vehicles', 'pricing_settings'].includes(f.name))

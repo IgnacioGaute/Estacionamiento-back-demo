@@ -3,7 +3,9 @@
 ### Comprobantes (parking receipts)
 
 `src/tickets/parking-receipts.service.ts` + `PublicParkingReceiptsController`. Per-playa delivery channels live in
-`TicketScheduleSettings.receiptDelivery` (`{whatsapp, qr, print, paperWidth: 58|80}`, all off by default).
+`TicketScheduleSettings.receiptDelivery` (`{whatsapp, qr, print, paperWidth: 58|80, note?}`, all off by default;
+`note` is the admin's free footer text, normalized by `textoDelComprobante`, kept when a save omits it and frozen
+into the snapshot).
 Issuing freezes a `snapshot` and a random 256-bit token; `ParkingReceipt` is unique per
 `playaId + registrationId + kind` (`ENTRY`/`EXIT`), so a retry reuses the same link instead of charging again.
 `GET /public/parking-receipts/:token` is the only unauthenticated read route with customer data (the other public
