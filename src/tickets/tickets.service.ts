@@ -268,9 +268,11 @@ async removeTicketPrice(id: string) {
       const merged = { ...this.defaultTicketSchedule, ...current, ...dto };
       // El texto del comprobante viaja con los medios de entrega; si quien guarda no lo manda
       // (una pantalla anterior), se conserva el que había en lugar de borrarlo.
+      // Sin texto no se guarda la clave: la configuración queda como la de antes.
       if (dto.receiptDelivery) {
-        const note = dto.receiptDelivery.note === undefined ? current?.receiptDelivery?.note : dto.receiptDelivery.note;
-        merged.receiptDelivery = { ...dto.receiptDelivery, note: textoDelComprobante(note) };
+        const { whatsapp, qr, print, paperWidth } = dto.receiptDelivery;
+        const note = textoDelComprobante(dto.receiptDelivery.note === undefined ? current?.receiptDelivery?.note : dto.receiptDelivery.note);
+        merged.receiptDelivery = note ? { whatsapp, qr, print, paperWidth, note } : { whatsapp, qr, print, paperWidth };
       }
       if (dto.shiftsEnabled === false) merged.multipleShiftsEnabled = false;
       if (dto.sueldosPorUsuario != null) {

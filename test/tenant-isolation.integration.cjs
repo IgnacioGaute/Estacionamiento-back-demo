@@ -864,7 +864,7 @@ test('comprobantes: permisos, aislamiento, entrega configurable y enlaces inmuta
   await ds.getRepository(Empresa).update(b.empresaId, { contactoTelefono: null });
   // Lo mismo con el texto del pie: vaciarlo no lo saca del comprobante de entrada ya entregado.
   await http('patch', '/tickets/schedule-settings').send({ receiptDelivery: { ...settings, note: ' \n ' } }).expect(200);
-  assert.equal((await http('get', '/tickets/schedule-settings').expect(200)).body.receiptDelivery.note, null);
+  assert.deepEqual((await http('get', '/tickets/schedule-settings').expect(200)).body.receiptDelivery, settings);
   const exit = await http('post', path).send({ kind: 'EXIT' }).expect(201);
   assert.equal(exit.body.snapshot.contactPhone, null);
   assert.equal(exit.body.snapshot.note, null);
