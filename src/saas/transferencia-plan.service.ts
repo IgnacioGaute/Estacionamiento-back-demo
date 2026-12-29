@@ -16,6 +16,7 @@ import {
 import { MercadoPagoPlataforma } from './mercadopago-plataforma';
 import { loQueHayQuePagar } from './cobros-plataforma.service';
 import { ZONA } from './estado-cuenta';
+import { avisarPlataforma } from 'src/notificaciones/avisar-plataforma';
 import {
   decidirPedido,
   GRACIA_TARDIA_MS,
@@ -34,6 +35,13 @@ const RECORDAR_BUSQUEDA_MS = 5_000;
 // Si dos empresas eligen a la vez los mismos centavos, la segunda choca con el índice único y elige
 // otros.
 const INTENTOS_DE_CENTAVOS = 5;
+
+const PARA_REVISAR = {
+  titulo: 'Transferencia para revisar',
+  cuerpo: 'Entró una transferencia del plan de una empresa que hay que confirmar a mano.',
+  ruta: '/admin/planes',
+  etiqueta: 'transferencia-plan',
+};
 
 const mismoImporte = (a: number, b: number) => Math.abs(a - b) < 0.005;
 
@@ -275,6 +283,7 @@ export class TransferenciaPlanService {
             this.logger.warn(
               `Transferencia del plan en revisión: entró, pero lo que debe la empresa ${pedido.empresaId} ya no es lo del pedido.`,
             );
+            avisarPlataforma(PARA_REVISAR);
           }
           continue;
         }
@@ -287,6 +296,7 @@ export class TransferenciaPlanService {
           this.logger.warn(
             `Pago del plan por transferencia en revisión (empresa ${pedido.empresaId}, ${decision.operaciones.length} operación/es).`,
           );
+          avisarPlataforma(PARA_REVISAR);
           continue;
         }
         // Sin transferencia: si ya no debe eso (pagó por otro medio, cambió el plan) o pasó la gracia

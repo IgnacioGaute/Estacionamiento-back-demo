@@ -142,6 +142,9 @@ export const SUSPENDED_ENDPOINTS: Record<string, readonly string[]> = {
     'desactivarDebito',
   ],
   UsersController: ['findOne', 'updatePassword'],
+  // Leer los avisos (la plataforma le escribe también a una cuenta suspendida) y las notificaciones.
+  NotesController: ['findAll', 'unread', 'markRead', 'markAllRead'],
+  NotificacionesController: ['estado', 'registrar', 'quitar', 'probar'],
   TicketsController: [
     'getVehicleTypes',
     'getSchedule',

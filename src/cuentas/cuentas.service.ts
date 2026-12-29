@@ -140,14 +140,48 @@ export class CuentasService {
       const [playa] = await m.query('SELECT modulos FROM playas WHERE id = $1', [playaId]);
       if (!playa?.modulos?.inquilinos) return null;
       const actual = await this.estadoDeudores(m);
-      for (const d of actual.deudores.filter((x) => x.nuevo))
-        await m.query(
-          `INSERT INTO deudas_vistas ("playaId", "usuarioId", "customerId", "vencidoDesde", tramo)
-           VALUES ($1, $2, $3, $4, $5) ON CONFLICT ("usuarioId", "customerId", "vencidoDesde", tramo) DO NOTHING`,
-          [playaId, usuarioId, d.id, d.vencidoDesde, d.tramo],
-        );
+      await this.guardarVistas(m, playaId, usuarioId, actual.deudores);
       return { ...actual, nuevos: 0, deudores: actual.deudores.map((d) => ({ ...d, nuevo: false })) };
     });
+  }
+
+  private async guardarVistas(m: EntityManager, playaId: string, usuarioId: string, deudores: { id: string; vencidoDesde: string; tramo: Tramo; nuevo: boolean }[]) {
+    for (const d of deudores.filter((x) => x.nuevo))
+      await m.query(
+        `INSERT INTO deudas_vistas ("playaId", "usuarioId", "customerId", "vencidoDesde", tramo)
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT ("usuarioId", "customerId", "vencidoDesde", tramo) DO NOTHING`,
+        [playaId, usuarioId, d.id, d.vencidoDesde, d.tramo],
+      );
+  }
+
+  // Para los avisos automáticos (src/notificaciones/avisos-inquilinos.service.ts): las deudas, con
+  // `nuevo` según lo que ya se avisó (la «persona» del scope es el sistema), y desde cuándo no paga
+  // cada uno. Quedan dadas por avisadas en la misma transacción que publica el aviso.
+  async deudasParaAvisar(m: EntityManager) {
+    const { deudores, total } = await this.estadoDeudores(m);
+    const pagos: { customerId: string; ultimo: string }[] = deudores.length
+      ? await m.query(
+          `SELECT p."customerId", to_char(MAX(p.fecha), 'YYYY-MM-DD') AS ultimo FROM cuenta_movimientos p
+           WHERE p.tipo = 'PAGO' AND p."customerId" = ANY($1)
+             AND NOT EXISTS (SELECT 1 FROM cuenta_movimientos a WHERE a."anulaId" = p.id)
+           GROUP BY p."customerId"`,
+          [deudores.map((d) => d.id)],
+        )
+      : [];
+    const ultimo = new Map(pagos.map((p) => [p.customerId, p.ultimo]));
+    return { total, deudores: deudores.map((d) => ({ ...d, ultimoPago: ultimo.get(d.id) ?? null })) };
+  }
+
+  async darPorAvisadas(m: EntityManager, deudores: { id: string; vencidoDesde: string; tramo: Tramo; nuevo: boolean }[]) {
+    const scope = tenantContext.getStore()!;
+    await this.guardarVistas(m, scope.playaId, scope.userId, deudores);
+  }
+
+  // Los abonos de este mes que todavía no se cargaron: el mismo cálculo que «Cargar abonos».
+  async abonosSinCargar(m: EntityManager) {
+    const mes = hoy().slice(0, 7);
+    const plan = await this.planDeAbonos(m, mes, await diaDeVencimiento(m));
+    return { mes, cantidad: plan.aCargar.length, total: plan.total };
   }
 
   private async estadoDeudores(m: EntityManager) {

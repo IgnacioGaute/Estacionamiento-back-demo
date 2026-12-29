@@ -7,43 +7,52 @@ type AutomaticNote = {
   sourceKey: string;
   origin: string;
   sourceType: string;
-  sourceId: string;
+  sourceId: string | null;
   description?: string | null;
   context?: string;
   usuarioId?: string | null;
   // Por defecto para revisar: una operación nueva que olvide clasificarse suma al número en vez de perderse.
   paraRevisar?: boolean;
+  // Solo para la administración: el operador no la ve ni le suma al número.
+  soloAdmin?: boolean;
+  // La publica el sistema (las tareas diarias, la plataforma) y no una persona.
+  sinAutor?: boolean;
+  // Una sola vez por sourceKey: si ya se publicó no cambia ni vuelve a quedar pendiente.
+  unica?: boolean;
+  // La playa donde se publica cuando se escribe fuera del scope de una (un aviso a varias empresas).
+  destino?: TenantScope;
 };
-type PendingNote = { noteId: string; authorId: string; scope?: TenantScope };
+type PendingNote = { noteId: string; authorId: string | null; scope?: TenantScope };
 const QUEUE = 'automaticNotes';
 const SNAPSHOTS = 'automaticNoteSnapshots';
 
-/** La nota y su operación se confirman o se deshacen juntas. */
-export async function publishAutomaticNote(manager: EntityManager, input: AutomaticNote) {
+/** La nota y su operación se confirman o se deshacen juntas. Devuelve si quedó publicada (o cambió). */
+export async function publishAutomaticNote(manager: EntityManager, input: AutomaticNote): Promise<boolean> {
   const description = input.description?.trim();
-  const scope = tenantContext.getStore();
-  const authorId = input.usuarioId || scope?.userId;
-  if (!description || !authorId) return;
+  const scope = input.destino ?? tenantContext.getStore();
+  const authorId = input.sinAutor ? null : input.usuarioId || scope?.userId;
+  if (!description || (!authorId && !input.sinAutor)) return false;
   if (!manager.queryRunner?.isTransactionActive) {
     return manager.transaction(m => publishAutomaticNote(m, input));
   }
   const rows = await manager.query(`
-    INSERT INTO notes (id, "playaId", "userId", description, "sourceKey", origin, "sourceType", "sourceId", context, "paraRevisar", date, hours, "createdAt")
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+    INSERT INTO notes (id, "playaId", "userId", description, "sourceKey", origin, "sourceType", "sourceId", context, "paraRevisar", "soloAdmin", date, hours, "createdAt")
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
       (CURRENT_TIMESTAMP AT TIME ZONE 'America/Argentina/Buenos_Aires')::date,
       (CURRENT_TIMESTAMP AT TIME ZONE 'America/Argentina/Buenos_Aires')::time, CURRENT_TIMESTAMP)
-    ON CONFLICT ("sourceKey") DO UPDATE SET
+    ON CONFLICT ("sourceKey") ${input.unica ? 'DO NOTHING' : `DO UPDATE SET
       description = EXCLUDED.description, context = EXCLUDED.context, origin = EXCLUDED.origin, "paraRevisar" = EXCLUDED."paraRevisar",
       "userId" = EXCLUDED."userId", date = EXCLUDED.date, hours = EXCLUDED.hours,
       "createdAt" = EXCLUDED."createdAt", "readBy" = '{}'
     WHERE notes.description IS DISTINCT FROM EXCLUDED.description
-       OR notes.context IS DISTINCT FROM EXCLUDED.context
+       OR notes.context IS DISTINCT FROM EXCLUDED.context`}
     RETURNING id`, [randomUUID(), scope?.playaId ?? null, authorId, description,
-      input.sourceKey, input.origin, input.sourceType, input.sourceId, input.context ?? null, input.paraRevisar ?? true]);
+      input.sourceKey, input.origin, input.sourceType, input.sourceId, input.context ?? null, input.paraRevisar ?? true, input.soloAdmin ?? false]);
   if (rows[0]) {
     const queue: Map<string, PendingNote> = manager.queryRunner.data[QUEUE] ??= new Map();
-    queue.set(rows[0].id, { noteId: rows[0].id, authorId, scope });
+    queue.set(rows[0].id, { noteId: rows[0].id, authorId: authorId ?? null, scope });
   }
+  return !!rows[0];
 }
 
 /** No se anuncian notas de operaciones fallidas, ni antes del COMMIT exterior. */

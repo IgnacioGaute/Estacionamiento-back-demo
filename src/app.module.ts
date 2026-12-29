@@ -27,6 +27,7 @@ import { AssistantModule } from './assistant/assistant.module';
 import { CuentasModule } from './cuentas/cuentas.module';
 import { MercadoPagoModule } from './mercadopago/mercadopago.module';
 import { OperacionesModule } from './operaciones/operaciones.module';
+import { NotificacionesModule } from './notificaciones/notificaciones.module';
 
 @Module({
   imports: [ConfigModule.forRoot({
@@ -64,6 +65,7 @@ import { OperacionesModule } from './operaciones/operaciones.module';
   AssistantModule,
   CuentasModule,
   MercadoPagoModule,
+  NotificacionesModule,
   OperacionesModule
 ],
   controllers: [SaludController],

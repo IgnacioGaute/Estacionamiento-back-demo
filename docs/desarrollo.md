@@ -64,7 +64,9 @@ en «Mi plan» para pagarle a la plataforma),
 plataforma: con el token de la plataforma, habilitan pagar el plan por transferencia verificada sola; MercadoPago
 no informa el alias por la API),
 `MERCADOPAGO_PLATAFORMA_{ACCESS_TOKEN,PUBLIC_KEY,WEBHOOK_SECRET,WEBHOOK_URL}` y `PLATAFORMA_URL_FRONT` (la cuenta de
-MercadoPago donde la plataforma cobra el plan; otra aplicación que la de los QR de las empresas).
+MercadoPago donde la plataforma cobra el plan; otra aplicación que la de los QR de las empresas),
+`VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` y `VAPID_SUBJECT` (notificaciones en el celular; sin ellas quedan apagadas, ver
+`docs/notificaciones.md`).
 
 Connecting an empresa's MercadoPago (`POST /mercadopago/conectar`) requires the current version of the usage
 conditions (`src/mercadopago/condiciones.ts`, versioned text; never edit a published version, add a new one); the

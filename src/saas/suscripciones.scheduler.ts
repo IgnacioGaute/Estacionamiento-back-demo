@@ -3,6 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { SuscripcionesService } from './suscripciones.service';
 import { CobrosPlataformaService } from './cobros-plataforma.service';
 import { TransferenciaPlanService } from './transferencia-plan.service';
+import { avisarPlataforma } from 'src/notificaciones/avisar-plataforma';
 
 // Las tareas de las cuentas con la plataforma. Corren sin tenantContext a propósito —trabajan
 // sobre todas las empresas, con el rol dueño— y son idempotentes, así que reiniciar o tener dos
@@ -25,7 +26,14 @@ export class SuscripcionesScheduler {
   async revisar() {
     await this.buscarPagos();
     try {
-      await this.suscripciones.revisarVencimientos();
+      const { suspendidas } = await this.suscripciones.revisarVencimientos();
+      if (suspendidas)
+        avisarPlataforma({
+          titulo: suspendidas === 1 ? 'Se suspendió una cuenta' : `Se suspendieron ${suspendidas} cuentas`,
+          cuerpo: 'Por falta de pago. Tocá para ver las empresas.',
+          ruta: '/admin/empresas',
+          etiqueta: 'cuentas-suspendidas',
+        });
     } catch (error) {
       // Mañana se vuelve a intentar; mientras tanto el panel sigue mostrando el estado real,
       // porque se calcula de las fechas y no de lo que haya hecho esta tarea.

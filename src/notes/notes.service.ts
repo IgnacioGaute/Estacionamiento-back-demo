@@ -8,6 +8,7 @@ import { FilterOperator, paginate, PaginateQuery } from 'nestjs-paginate';
 import { User } from 'src/users/entities/user.entity';
 import { NotificationGateway } from './notification-gateway';
 import { v4 as uuidv4 } from 'uuid'; 
+import { tenantContext } from 'src/tenancy/tenant-context';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
 import timezone from 'dayjs/plugin/timezone';
@@ -16,10 +17,11 @@ dayjs.extend(utc);
 dayjs.extend(timezone);
 
 // Filtros de la cartelera. El origen agrupa por sourceType: sin sourceKey lo escribió alguien del
-// equipo; TICKET viene de entradas, descuentos y correcciones; CAJA/TURNO de la caja; el resto
-// (cuentas y comentarios de clientes, con el tipo de cliente como sourceType) de clientes.
+// equipo; TICKET viene de entradas, descuentos y correcciones; CAJA/TURNO de la caja; PLATAFORMA, lo
+// que escribió el super admin; el resto (cuentas, avisos de inquilinos y comentarios de clientes, con el
+// tipo de cliente como sourceType) de clientes.
 export const ESTADOS_AVISO = ['TODOS', 'SIN_LEER', 'LEIDOS'] as const;
-export const ORIGENES_AVISO = ['TODOS', 'EQUIPO', 'VEHICULOS', 'CAJA', 'CLIENTES'] as const;
+export const ORIGENES_AVISO = ['TODOS', 'EQUIPO', 'VEHICULOS', 'CAJA', 'CLIENTES', 'PLATAFORMA'] as const;
 export type FiltrosAvisos = {
   estado?: (typeof ESTADOS_AVISO)[number];
   origen?: (typeof ORIGENES_AVISO)[number];
@@ -39,6 +41,11 @@ const PENDIENTE = (a: string, lector = ':readerId') =>
   `(${a}."paraRevisar" AND ${FECHA(a)} > CAST(CURRENT_TIMESTAMP AT TIME ZONE 'America/Argentina/Buenos_Aires' AS date) - ${DIAS_PENDIENTE}
     AND (${a}."userId" IS NULL OR ${a}."userId" != ${lector}::uuid) AND NOT (${lector}::uuid = ANY(${a}."readBy")))`;
 
+// Los avisos de la administración (deudas de inquilinos, mensajes de la plataforma) no existen para el
+// operador: ni en la cartelera, ni en los conteos, ni pidiéndolos por su id.
+const esOperador = () => tenantContext.getStore()?.role === 'USER';
+const VISIBLE = (a: string) => (esOperador() ? `NOT ${a}."soloAdmin"` : 'TRUE');
+
 const filtroInvalido = (message: string) => new BadRequestException({ code: 'FILTRO_INVALIDO', message });
 const fechaValida = (v: string) => /^\d{4}-\d{2}-\d{2}$/.test(v) && dayjs(v).format('YYYY-MM-DD') === v;
 
@@ -54,10 +61,12 @@ function validarFiltros(f: FiltrosAvisos): Required<FiltrosAvisos> {
 }
 
 function aplicarFiltros(qb: SelectQueryBuilder<Note>, a: string, f: Required<FiltrosAvisos>, userId?: string) {
+  qb.andWhere(VISIBLE(a));
   if (f.origen === 'EQUIPO') qb.andWhere(`${a}."sourceKey" IS NULL`);
   if (f.origen === 'VEHICULOS') qb.andWhere(`${a}."sourceKey" IS NOT NULL AND ${a}."sourceType" = 'TICKET'`);
   if (f.origen === 'CAJA') qb.andWhere(`${a}."sourceKey" IS NOT NULL AND ${a}."sourceType" IN ('CAJA', 'TURNO')`);
-  if (f.origen === 'CLIENTES') qb.andWhere(`${a}."sourceKey" IS NOT NULL AND COALESCE(${a}."sourceType", '') NOT IN ('TICKET', 'CAJA', 'TURNO')`);
+  if (f.origen === 'CLIENTES') qb.andWhere(`${a}."sourceKey" IS NOT NULL AND COALESCE(${a}."sourceType", '') NOT IN ('TICKET', 'CAJA', 'TURNO', 'PLATAFORMA')`);
+  if (f.origen === 'PLATAFORMA') qb.andWhere(`${a}."sourceType" = 'PLATAFORMA'`);
   if (f.desde) qb.andWhere(`${FECHA(a)} >= CAST(:desde AS date)`, { desde: f.desde });
   if (f.hasta) qb.andWhere(`${FECHA(a)} <= CAST(:hasta AS date)`, { hasta: f.hasta });
   if (f.autor) qb.andWhere(`${a}."userId" = CAST(:autor AS uuid)`, { autor: f.autor });
@@ -169,7 +178,7 @@ export class NotesService {
         `SELECT count(*)::int AS total,
            count(*) FILTER (WHERE ${PENDIENTE('n', '$1')})::int AS "sinLeer",
            count(*) FILTER (WHERE ${FECHA('n')} = (CURRENT_TIMESTAMP AT TIME ZONE 'America/Argentina/Buenos_Aires')::date)::int AS hoy
-         FROM notes n`, [userId]),
+         FROM notes n WHERE ${VISIBLE('n')}`, [userId]),
       this.noteRepository.query(
         `SELECT DISTINCT u.id, trim(concat_ws(' ', u."firstName", u."lastName")) AS nombre
          FROM notes n JOIN users u ON u.id = n."userId" ORDER BY nombre`),
@@ -184,7 +193,7 @@ export class NotesService {
   async findOne(id: string) {
     try {
       const note = await this.noteRepository.findOne({
-        where: { id },
+        where: { id, ...(esOperador() ? { soloAdmin: false } : {}) },
         relations: ['user'],
       });
   
@@ -250,7 +259,7 @@ export class NotesService {
   }
   // Lo que suma al número del encabezado: el mismo criterio que la cartelera.
   async unread(userId: string) {
-    const notes: { id: string }[] = await this.noteRepository.query(`SELECT n.id FROM notes n WHERE ${PENDIENTE('n', '$1')}`, [userId]);
+    const notes: { id: string }[] = await this.noteRepository.query(`SELECT n.id FROM notes n WHERE ${VISIBLE('n')} AND ${PENDIENTE('n', '$1')}`, [userId]);
     return notes.map(note => note.id);
   }
 
@@ -261,13 +270,30 @@ export class NotesService {
       .where('id = :id', { id })
       .andWhere('NOT (:userId::uuid = ANY("readBy"))', { userId })
       .execute();
+    await this.leerEnLasDemasPlayas(userId);
     return { success: true };
+  }
+
+  // Un mensaje de la plataforma llega a cada playa de la empresa: leerlo en una alcanza. Las otras
+  // playas están fuera del scope de esta, así que se marca aparte, solo las copias de los mensajes
+  // que esta persona ya leyó acá y solo dentro de su empresa.
+  private async leerEnLasDemasPlayas(userId: string) {
+    const scope = tenantContext.getStore();
+    if (!scope?.empresaId || esOperador()) return;
+    const leidos: { sourceId: string }[] = await this.noteRepository.query(
+      `SELECT DISTINCT "sourceId" FROM notes WHERE "sourceType" = 'PLATAFORMA' AND $1::uuid = ANY("readBy")`, [userId]);
+    if (!leidos.length) return;
+    await tenantContext.exit(() => this.noteRepository.query(
+      `UPDATE notes n SET "readBy" = array_append(n."readBy", $1::uuid) FROM playas p
+       WHERE p.id = n."playaId" AND p."empresaId" = $2 AND n."sourceType" = 'PLATAFORMA' AND n."sourceId" = ANY($3::uuid[])
+         AND NOT ($1::uuid = ANY(n."readBy"))`, [userId, scope.empresaId, leidos.map((l) => l.sourceId)]));
   }
 
   // Todos los pendientes de la playa de una vez (RLS limita a la playa actual). Lo propio no cambia.
   async markAllRead(userId: string) {
     const result = await this.noteRepository.query(
-      `UPDATE notes n SET "readBy" = array_append(n."readBy", $1::uuid) WHERE ${PENDIENTE('n', '$1')}`, [userId]);
+      `UPDATE notes n SET "readBy" = array_append(n."readBy", $1::uuid) WHERE ${VISIBLE('n')} AND ${PENDIENTE('n', '$1')}`, [userId]);
+    await this.leerEnLasDemasPlayas(userId);
     return { success: true, leidos: result?.[1] ?? 0 };
   }
 

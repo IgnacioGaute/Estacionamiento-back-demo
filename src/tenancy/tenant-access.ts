@@ -272,6 +272,8 @@ export class TenantInterceptor implements NestInterceptor {
         'AvisoMercadoPagoController',
         'PlanesPublicosController',
         'SaludController',
+        'NotificacionesController',
+        'AvisosPlataformaController',
       ].includes(controller) ||
       req.platformAccountService
     )

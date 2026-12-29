@@ -1,7 +1,7 @@
 # Empresas, playas y acceso a los datos
 
 SUPER_ADMIN administra empresas, playas, usuarios y asignaciones en `/admin/empresas`.
-El frontend no muestra operación, caja ni avisos a ese rol. Su acceso operativo en el
+El frontend no muestra operación, caja ni avisos a ese rol (los que él les escribe a las empresas: docs/notificaciones.md). Su acceso operativo en el
 backend requiere elegir explícitamente una playa mediante `X-Playa-Id`.
 
 ## Operación por empresa y playa

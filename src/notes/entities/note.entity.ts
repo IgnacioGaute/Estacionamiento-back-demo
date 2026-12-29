@@ -50,6 +50,10 @@ export class Note {
   @Column('boolean', { default: true })
   paraRevisar: boolean;
 
+  // La ve la administración y no el operador: deudas de inquilinos y mensajes de la plataforma.
+  @Column('boolean', { default: false })
+  soloAdmin: boolean;
+
   @Column('date', { nullable: true })
   date: string | null;
   
