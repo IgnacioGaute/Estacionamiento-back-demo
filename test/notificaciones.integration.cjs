@@ -69,6 +69,7 @@ before(async () => {
       ['1790000056000-deudas-vistas', 'DeudasVistas1790000056000'],
       ['1790000058000-correcciones', 'Correcciones1790000058000'],
       ['1790000064000-notificaciones', 'Notificaciones1790000064000'],
+      ['1790000065000-aperturas-app', 'AperturasApp1790000065000'],
     ]) await new (load('database/migrations/' + archivo, clase))().up(runner);
   } finally { await runner.release(); }
   const { Test } = require('@nestjs/testing');
@@ -160,6 +161,28 @@ test('solo administradores y super admins activan las notificaciones, y solo con
   // El rol de una playa no llega a la tabla ni con SQL.
   await assert.rejects(tenantContext.run({ empresaId: a.empresa.id, playaId: a.playas[0].id, userId: a.admin.id }, () => app.get(DataSource).query('SELECT * FROM dispositivos_push')), /permission denied/);
   await assert.rejects(tenantContext.run({ empresaId: a.empresa.id, playaId: a.playas[0].id, userId: a.admin.id }, () => app.get(DataSource).query('SELECT * FROM avisos_plataforma')), /permission denied/);
+});
+
+test('el super admin ve quién tiene las notificaciones y quién abre el sistema desde el ícono', async () => {
+  const abrir = (quien, sistema, instalada) => pedir('post', '/notificaciones/apertura', quien).send({ sistema, instalada });
+  await abrir(a.op, 'android', true).expect(201);
+  await abrir(a.op, 'android', true).expect(201);
+  await abrir(a.admin, 'ios', false).expect(201);
+  await abrir(a.admin, 'ios', true).expect(201);
+  await abrir(b.admin, 'computadora', false).expect(201);
+  await abrir(a.op, 'heladera', true).expect(400);
+  const ruta = '/tenancy/avisos/dispositivos/' + a.empresa.id;
+  const { body } = await pedir('get', ruta, raiz).expect(200);
+  const de = (u) => body.find((f) => f.usuarioId === u.id);
+  assert.equal(body.length, 2, 'solo los usuarios de esa empresa');
+  assert.equal(de(a.admin).notificaciones, 1);
+  assert.deepEqual(de(a.admin).aperturas.map((x) => [x.sistema, x.instalada]), [['ios', true], ['ios', false]], 'la última primero');
+  assert.equal(de(a.op).notificaciones, 0);
+  assert.deepEqual(de(a.op).aperturas.map((x) => [x.sistema, x.instalada]), [['android', true]], 'abrirla de nuevo no duplica');
+  assert.ok(!JSON.stringify(body).includes('googleapis'), 'la dirección del equipo no sale del servidor');
+  await pedir('get', ruta, a.admin, a.playas[0].id).expect(403);
+  await pedir('get', ruta, a.op, a.playas[0].id).expect(403);
+  await assert.rejects(tenantContext.run({ empresaId: a.empresa.id, playaId: a.playas[0].id, userId: a.admin.id }, () => app.get(DataSource).query('SELECT * FROM aperturas_app')), /permission denied/);
 });
 
 test('una deuda nueva se publica y se notifica una vez; vuelve a avisar al cambiar de tramo', async () => {

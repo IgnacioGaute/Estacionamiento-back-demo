@@ -4,7 +4,7 @@ import { DataSource } from 'typeorm';
 import * as webpush from 'web-push';
 import { tenantContext } from 'src/tenancy/tenant-context';
 import { AvisoDePlaya, conectarAvisosPlataforma } from './avisar-plataforma';
-import type { DispositivoPushDto } from './dto/notificaciones.dto';
+import type { AperturaDto, DispositivoPushDto } from './dto/notificaciones.dto';
 
 export type NotificacionPush = {
   titulo: string;
@@ -94,6 +94,32 @@ export class NotificacionesService implements OnModuleInit {
     await tenantContext.exit(() =>
       this.ds.query('DELETE FROM dispositivos_push WHERE "usuarioId" = $1 AND endpoint = $2', [usuarioId, endpoint]));
     return { activadas: false };
+  }
+
+  async anotarApertura(usuarioId: string, { sistema, instalada }: AperturaDto) {
+    await tenantContext.exit(() =>
+      this.ds.query(
+        `INSERT INTO aperturas_app ("usuarioId", sistema, instalada) VALUES ($1, $2, $3)
+         ON CONFLICT ("usuarioId", sistema, instalada) DO UPDATE SET "ultimaVez" = now()`,
+        [usuarioId, sistema, instalada],
+      ));
+    return { anotada: true };
+  }
+
+  /**
+   * De cada usuario de una empresa, en cuántos equipos le llegan las notificaciones y desde dónde abre
+   * el sistema. Cuenta solo los equipos a los que hoy se enviaría (mismo criterio que `enviar`).
+   */
+  dispositivosDeEmpresa(empresaId: string) {
+    return this.ds.query(
+      `SELECT u.id AS "usuarioId",
+         (SELECT count(*)::int FROM dispositivos_push d
+          WHERE d."usuarioId" = u.id AND d."authVersion" = u."authVersion" AND u.role IN ('ADMIN', 'SUPER_ADMIN')) AS notificaciones,
+         COALESCE((SELECT json_agg(json_build_object('sistema', a.sistema, 'instalada', a.instalada, 'ultimaVez', a."ultimaVez") ORDER BY a."ultimaVez" DESC)
+          FROM aperturas_app a WHERE a."usuarioId" = u.id), '[]') AS aperturas
+       FROM users u WHERE u."empresaId" = $1 AND u."deletedAt" IS NULL ORDER BY u.id`,
+      [empresaId],
+    );
   }
 
   /** Una de prueba, solo a los dispositivos de quien la pide. */

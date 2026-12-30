@@ -1,5 +1,6 @@
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsBoolean, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, MaxLength, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsBoolean, IsIn, IsNotEmpty, IsOptional, IsString, IsUUID, Matches, MaxLength, ValidateNested } from 'class-validator';
+import { SISTEMAS, Sistema } from '../entities/apertura-app.entity';
 
 class ClavesPushDto {
   @IsString() @Matches(/^[A-Za-z0-9_-]{80,100}=*$/) p256dh: string;
@@ -13,6 +14,11 @@ export class DispositivoPushDto {
 
 export class QuitarDispositivoDto {
   @IsString() @MaxLength(2000) endpoint: string;
+}
+
+export class AperturaDto {
+  @IsIn(SISTEMAS) sistema: Sistema;
+  @IsBoolean() instalada: boolean;
 }
 
 export class AvisoPlataformaDto {

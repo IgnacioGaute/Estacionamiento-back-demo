@@ -2,6 +2,8 @@
 // Use controller metadata, not the URL spelling (Express also accepts mixed case/trailing slashes).
 export const OPERATOR_ENDPOINTS: Record<string, readonly string[]> = {
   AssistantController: ['chat', 'stream'],
+  // Solo anotar desde dónde abrió el sistema: activar notificaciones es de la administración.
+  NotificacionesController: ['apertura'],
   TicketsController: [
     'receiptHistory',
     'prepareOffline',
@@ -144,7 +146,7 @@ export const SUSPENDED_ENDPOINTS: Record<string, readonly string[]> = {
   UsersController: ['findOne', 'updatePassword'],
   // Leer los avisos (la plataforma le escribe también a una cuenta suspendida) y las notificaciones.
   NotesController: ['findAll', 'unread', 'markRead', 'markAllRead'],
-  NotificacionesController: ['estado', 'registrar', 'quitar', 'probar'],
+  NotificacionesController: ['estado', 'registrar', 'quitar', 'probar', 'apertura'],
   TicketsController: [
     'getVehicleTypes',
     'getSchedule',

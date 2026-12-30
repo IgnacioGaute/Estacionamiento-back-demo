@@ -60,6 +60,16 @@ una dada de baja, no; una sin playas se informa en `sinPlaya`. No se edita ni se
 Al super admin le llegan las transferencias del plan para revisar y las cuentas suspendidas por falta de pago
 (`avisar-plataforma.ts`).
 
+## Quién las tiene activadas y quién usa la app
+
+Plataforma → Empresas → la empresa → Usuarios (`GET /tenancy/avisos/dispositivos/:empresaId`, solo super admin): de cada
+usuario, en cuántos equipos le llegan las notificaciones (los que hoy las recibirían) y desde dónde abre el sistema.
+
+El celular no informa si la app está instalada. Se sabe cuando la abren desde el ícono: el front lo manda una vez por día y
+por equipo (`POST /notificaciones/apertura`, cualquier rol) y `aperturas_app` guarda la última vez de cada combinación de
+persona, sistema (`ios`, `android`, `computadora`) e instalada o navegador. Quien la desinstala no se detecta: solo deja de
+actualizarse la fecha.
+
 ## Envío (Web Push)
 
 Variables del backend; sin ellas las notificaciones quedan apagadas y la pantalla no las ofrece, pero los avisos se
