@@ -37,6 +37,18 @@ Usan `notificar` de `publishAutomaticNote` (sale después del COMMIT, si el avis
 | Caja sin cerrar (`cajas-sin-cerrar.service.ts`, solo administración) | Desde que la misma caja (`cash_sessions`) lleva 24 horas abierta, una vez por cada día. Es un solo aviso por apertura, que se actualiza. Al operador no se le notifica: se lo recuerda su botón de turno en el inicio y «Mi turno» |
 | Aviso de … | Cuando alguien del equipo publica un aviso; lleva su texto. Editarlo no vuelve a notificar |
 
+## El plan de la empresa (`avisos-plan.service.ts`)
+
+Cada hora de 9 a 20, a la administración de cada empresa, con las mismas fechas y los mismos días que la franja de arriba
+de la pantalla (`situacionDeCuenta` y `cuentaConAlerta`): 3 días antes de que termine la prueba o venza el plan, el día que
+vence, con el primer día de atraso (con la fecha en que se suspende), el día antes de la suspensión y al suspenderse por
+falta de pago. Con débito automático solo si MercadoPago no pudo cobrar. No avisa a las bonificadas, sin activar o
+suspendidas a mano.
+
+Es un aviso por vencimiento en cada playa (`plan:<empresa>:<vencimiento>:<playa>`, tipo `PLATAFORMA`, solo administración)
+que se actualiza al cambiar de etapa, y una sola notificación por administrador, que abre la pantalla de pago. Días de
+gracia nuevos corren la fecha de suspensión y vuelven a avisar. Al pagar deja de estar para revisar. No lleva importes.
+
 ## Avisos de la plataforma
 
 Plataforma → Avisos (`/admin/avisos`), solo super admin: `GET|POST /tenancy/avisos`. El `POST` recibe

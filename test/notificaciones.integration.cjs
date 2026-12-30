@@ -375,6 +375,54 @@ test('una caja que nadie cierra se avisa desde el primer día y una vez por cada
   assert.deepEqual(await enHora('2026-12-25T13:00:00Z'), [], 'cerrada, no avisa más');
 });
 
+test('el plan de la empresa: avisa al cambiar de etapa, una vez por administrador aunque tenga dos playas', async () => {
+  const [a1, a2] = a.playas;
+  const plan = app.get(load('notificaciones/avisos-plan.service', 'AvisosPlanService'));
+  // Pagado hasta el 31/12: vence el 01/01, y con más de 5 días de atraso se suspende el 07/01.
+  const fijar = (campos) => ds.query(`INSERT INTO suscripciones ("empresaId", alta, "pagadoHasta") VALUES ($1, '2026-10-01', $2)
+    ON CONFLICT ("empresaId") DO UPDATE SET "pagadoHasta" = $2, "debitoEstado" = $3, "motivoSuspension" = $4, "suspendidaEl" = $5`,
+    [a.empresa.id, campos.pagadoHasta ?? '2026-12-31', campos.debitoEstado ?? null, campos.motivo ?? null, campos.suspendidaEl ?? null]);
+  const el = async (dia) => { enviadas = []; await enFecha(dia, () => Promise.all([plan.revisar(), plan.revisar()])); await esperarEnvios(1); return enviadas.map((e) => [e.a, e.titulo]); };
+  const avisos = async (quien, playa) => (await cartelera(quien, playa, '&origen=PLATAFORMA')).data.filter((n) => n.origin === 'Plan del sistema');
+  await fijar({});
+  assert.deepEqual(await el('2026-12-28'), []);
+  assert.deepEqual(await el('2026-12-29'), [['admin-a', 'El plan está por vencer']]);
+  assert.equal(enviadas[0].ruta, '/admin/plan/pagar');
+  assert.deepEqual(await el('2026-12-30'), [], 'la misma etapa no se repite');
+  assert.deepEqual(await el('2027-01-01'), [['admin-a', 'Hoy vence el plan']]);
+  assert.deepEqual(await el('2027-01-02'), [['admin-a', 'El pago del plan está atrasado']]);
+  assert.match(enviadas[0].cuerpo, /Venció el 01\/01\/2027.*se suspende el 07\/01\/2027/);
+  assert.deepEqual(await el('2027-01-04'), []);
+  assert.deepEqual(await el('2027-01-06'), [['admin-a', 'Mañana se suspende la cuenta']]);
+
+  // Un solo aviso por playa, que se actualiza; el operador no lo ve y leerlo en una alcanza.
+  const enA1 = await avisos(a.admin, a1);
+  assert.deepEqual(enA1.map((n) => n.context), ['Mañana se suspende la cuenta']);
+  assert.deepEqual(await avisos(a.op, a1), []);
+  await pedir('post', `/notes/${enA1[0].id}/read`, a.admin, a1.id).expect(201);
+  const [copia] = await avisos(a.admin, a2);
+  assert.deepEqual((await ds.query('SELECT "readBy" FROM notes WHERE id = $1', [copia.id]))[0].readBy, [a.admin.id]);
+  assert.deepEqual(await avisos(b.admin, b.playas[0]), [], 'cada empresa ve solo lo suyo');
+
+  // Suspendida por falta de pago avisa; a mano no.
+  await ds.query(`UPDATE empresas SET estado = 'SUSPENDIDA' WHERE id = $1`, [a.empresa.id]);
+  await fijar({ motivo: 'MANUAL', suspendidaEl: '2027-01-07T08:00:00Z' });
+  assert.deepEqual(await el('2027-01-07'), []);
+  await fijar({ motivo: 'FALTA_DE_PAGO', suspendidaEl: '2027-01-07T08:00:00Z' });
+  assert.deepEqual(await el('2027-01-07'), [['admin-a', 'La cuenta se suspendió']]);
+  // Pagó: deja de estar para revisar, sin borrarse.
+  await ds.query(`UPDATE empresas SET estado = 'ACTIVA' WHERE id = $1`, [a.empresa.id]);
+  await fijar({ pagadoHasta: '2027-01-31' });
+  assert.deepEqual(await el('2027-01-08'), []);
+  assert.deepEqual((await avisos(a.admin, a1)).map((n) => n.paraRevisar), [false]);
+  // Con débito automático se cobra solo: avisa únicamente si no se pudo cobrar.
+  await fijar({ pagadoHasta: '2027-01-31', debitoEstado: 'authorized' });
+  assert.deepEqual(await el('2027-01-30'), []);
+  assert.deepEqual(await el('2027-02-01'), []);
+  assert.deepEqual(await el('2027-02-02'), [['admin-a', 'No se pudo cobrar el plan']]);
+  await ds.query('DELETE FROM suscripciones WHERE "empresaId" = $1', [a.empresa.id]);
+});
+
 test('deja de recibir quien dejó de ser administrador, cambió la contraseña o sacó el permiso', async () => {
   const servicio = app.get(NotificacionesService);
   const aviso = { titulo: 't', cuerpo: 'c', ruta: '/notes', etiqueta: 'e' };
