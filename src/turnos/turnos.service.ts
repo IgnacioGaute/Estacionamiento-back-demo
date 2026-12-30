@@ -286,7 +286,8 @@ export class TurnosService {
         turnoAnteriorId: dto.turnoAnteriorId ?? ctx.legacyPending?.id ?? null }));
       if (ctx.legacyPending) await repo.update(ctx.legacyPending.id, { recibidoPorTurnoId: turno.id });
       if (dto.turnoAnteriorId && ctx.pending) await repo.update(dto.turnoAnteriorId, { recibidoPorTurnoId: turno.id });
-      await publishAutomaticNote(manager, { sourceKey: `apertura:${session.id}`, origin: 'Apertura de caja', sourceType: 'TURNO', sourceId: turno.id, usuarioId, paraRevisar: session.diferenciaApertura !== 0, description: dto.motivoApertura, context: `${caja.nombre} · ${turno.nombre}` });
+      await publishAutomaticNote(manager, { sourceKey: `apertura:${session.id}`, origin: 'Apertura de caja', sourceType: 'TURNO', sourceId: turno.id, usuarioId, paraRevisar: session.diferenciaApertura !== 0, description: dto.motivoApertura, context: `${caja.nombre} · ${turno.nombre}`,
+        ...(session.diferenciaApertura !== 0 ? { notificar: { titulo: 'Caja abierta con diferencia', cuerpo: `Lo que recibió ${turno.nombre} no coincide con lo que dejó el turno anterior.` } } : {}) });
       return turno;
     });
   }
@@ -435,7 +436,8 @@ export class TurnosService {
     // Una nota con el efectivo que coincide es informativa; una diferencia, un conteo corregido o un
     // cierre de administración se revisan.
     const paraRevisar = (turno.diferencia ?? 0) !== 0 || !!corregido || !!turno.motivoCierreForzado;
-    await publishAutomaticNote(manager, { sourceKey: `cierre:${turno.id}`, origin: 'Cierre de turno', sourceType: 'TURNO', sourceId: turno.id, usuarioId, paraRevisar, description, context: `${caja ?? 'Caja'} · ${turno.nombre}` });
+    await publishAutomaticNote(manager, { sourceKey: `cierre:${turno.id}`, origin: 'Cierre de turno', sourceType: 'TURNO', sourceId: turno.id, usuarioId, paraRevisar, description, context: `${caja ?? 'Caja'} · ${turno.nombre}`,
+      ...((turno.diferencia ?? 0) !== 0 ? { notificar: { titulo: 'Turno cerrado con diferencia', cuerpo: `Lo que se contó en el turno de ${turno.nombre} no coincide con lo esperado.` } } : {}) });
   }
 
   // El historial permite buscar por cierre; apertura sigue siendo el valor predeterminado.

@@ -26,6 +26,17 @@ Correr cada hora es para recuperarse de una caída: la clave única y un lock po
 instancias. Lo ya avisado se guarda en `deudas_vistas` a nombre de `SISTEMA` (un id que no es de nadie), sin tocar lo que
 vio cada administrador. La notificación no lleva nombres ni importes, porque se ve con el celular bloqueado.
 
+## Lo que pasa en la playa
+
+Usan `notificar` de `publishAutomaticNote` (sale después del COMMIT, si el aviso se publicó o cambió) o
+`avisarAdministradores` (`avisar-plataforma.ts`). No le llegan a quien lo hizo:
+
+| Notificación | Cuándo |
+| --- | --- |
+| Turno cerrado con diferencia / Caja abierta con diferencia | Al cerrar o al abrir, si no coincide. No va cuando solo se corrigió el conteo |
+| Caja sin cerrar (`cajas-sin-cerrar.service.ts`, solo administración) | Desde que la misma caja (`cash_sessions`) lleva 24 horas abierta, una vez por cada día. Es un solo aviso por apertura, que se actualiza. Al operador no se le notifica: se lo recuerda su botón de turno en el inicio y «Mi turno» |
+| Aviso de … | Cuando alguien del equipo publica un aviso; lleva su texto. Editarlo no vuelve a notificar |
+
 ## Avisos de la plataforma
 
 Plataforma → Avisos (`/admin/avisos`), solo super admin: `GET|POST /tenancy/avisos`. El `POST` recibe

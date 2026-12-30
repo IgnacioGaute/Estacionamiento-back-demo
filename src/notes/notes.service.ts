@@ -9,6 +9,7 @@ import { User } from 'src/users/entities/user.entity';
 import { NotificationGateway } from './notification-gateway';
 import { v4 as uuidv4 } from 'uuid'; 
 import { tenantContext } from 'src/tenancy/tenant-context';
+import { avisarAdministradores } from 'src/notificaciones/avisar-plataforma';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
 import timezone from 'dayjs/plugin/timezone';
@@ -118,6 +119,15 @@ export class NotesService {
           noteId: note.id,
           authorId: userId,
         });
+
+        // Lo que escribe el equipo también le suena a la administración, con el mensaje: es lo que se quiso decir.
+        const playaId = tenantContext.getStore()?.playaId;
+        if (playaId)
+          avisarAdministradores({
+            playaId, excepto: userId, etiqueta: `equipo:${note.id}`,
+            titulo: `Aviso de ${[user.firstName, user.lastName].filter(Boolean).join(' ').trim() || user.username}`,
+            cuerpo: note.description,
+          });
     
         return note;
       } catch (error: any) {

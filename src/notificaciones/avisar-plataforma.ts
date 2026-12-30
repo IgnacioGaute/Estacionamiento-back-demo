@@ -6,7 +6,14 @@ import type { NotificacionPush } from './notificaciones.service';
 type Aviso = Omit<NotificacionPush, 'playaId'>;
 let enviar: ((aviso: Aviso) => void) | null = null;
 
-export const conectarAvisosPlataforma = (fn: typeof enviar) => {
+// Lo que pasa en una playa, para los administradores de su empresa. `excepto`: quien lo hizo no recibe
+// una notificación de lo que acaba de hacer. Va siempre después del COMMIT y con el aviso ya publicado.
+export type AvisoDePlaya = { playaId: string; titulo: string; cuerpo: string; etiqueta: string; excepto?: string | null };
+let enviarDePlaya: ((aviso: AvisoDePlaya) => void) | null = null;
+
+export const conectarAvisosPlataforma = (fn: typeof enviar, dePlaya: typeof enviarDePlaya) => {
   enviar = fn;
+  enviarDePlaya = dePlaya;
 };
 export const avisarPlataforma = (aviso: Aviso) => enviar?.(aviso);
+export const avisarAdministradores = (aviso: AvisoDePlaya) => enviarDePlaya?.(aviso);

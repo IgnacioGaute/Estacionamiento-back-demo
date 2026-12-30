@@ -62,8 +62,12 @@ before(async () => {
       ['1790000015000-cuenta-corriente-inquilinos', 'CuentaCorrienteInquilinos1790000015000'],
       ['1790000021000-suscripciones', 'Suscripciones1790000021000'],
       ['1790000026000-plate-recognizer-cuentas', 'PlateRecognizerCuentas1790000026000'],
+      ['1790000028000-cajas-compartidas', 'CajasCompartidas1790000028000'],
+      ['1790000036000-turnos-diarios', 'TurnosDiarios1790000036000'],
       ['1790000043000-superadmin-operativo', 'SuperadminOperativo1790000043000'],
+      ['1790000050000-conteos-caja', 'ConteosCaja1790000050000'],
       ['1790000056000-deudas-vistas', 'DeudasVistas1790000056000'],
+      ['1790000058000-correcciones', 'Correcciones1790000058000'],
       ['1790000064000-notificaciones', 'Notificaciones1790000064000'],
     ]) await new (load('database/migrations/' + archivo, clase))().up(runner);
   } finally { await runner.release(); }
@@ -308,6 +312,67 @@ test('a todas: incluye a las suspendidas, que lo pueden leer, y dice cuáles no 
   await pedir('post', '/notes/read-all', b.admin, b.playas[0].id).expect(201);
   await pedir('post', `/notes/users/${b.admin.id}`, b.admin, b.playas[0].id).send({ description: 'No puede' }).expect(403);
   await ds.query(`UPDATE empresas SET estado = 'ACTIVA' WHERE id = $1`, [b.empresa.id]);
+});
+
+const esperarEnvios = async (n) => { for (let i = 0; i < 100 && enviadas.length < n; i++) await new Promise((r) => setTimeout(r, 20)); await new Promise((r) => setTimeout(r, 60)); };
+
+test('lo que escribe el equipo le suena a la administración, menos a quien lo escribió', async () => {
+  const [playa] = a.playas;
+  enviadas = [];
+  await pedir('post', `/notes/users/${a.op.id}`, a.op, playa.id).send({ description: 'Se rompió la barrera' }).expect(201);
+  await esperarEnvios(1);
+  assert.deepEqual(enviadas.map((e) => [e.a, e.titulo, e.cuerpo, e.playaId, e.ruta]), [['admin-a', 'Aviso de A USER', 'A1 · Se rompió la barrera', playa.id, '/notes']]);
+  enviadas = [];
+  await pedir('post', `/notes/users/${a.admin.id}`, a.admin, playa.id).send({ description: 'Lo vemos mañana' }).expect(201);
+  await esperarEnvios(1);
+  assert.deepEqual(enviadas, []);
+});
+
+test('un turno con diferencia notifica recién con el cierre confirmado, sin importes; uno que coincide no', async () => {
+  const [playa] = a.playas;
+  const db = app.get(DataSource);
+  await ds.getRepository(load('tickets/entities/ticket-schedule-settings.entity', 'TicketScheduleSettings')).save({ playaId: playa.id, dayStartHour: 7, dayEndHour: 20, shiftsEnabled: true });
+  const turnos = new (load('turnos/turnos.service', 'TurnosService'))(db.getRepository(load('turnos/entities/turno.entity', 'Turno')), db.getRepository(load('movimientos/entities/movimiento.entity', 'Movimiento')), db);
+  const comoOperador = (fn) => tenantContext.run({ empresaId: a.empresa.id, playaId: playa.id, userId: a.op.id, role: 'USER' }, fn);
+  const cerrar = (turno, efectivoContado, efectivoEsperado, observaciones) => comoOperador(() => turnos.close(turno.id, a.op.id, { efectivoContado, efectivoEsperado, efectivoParaSiguiente: efectivoContado, observaciones }, 'USER'));
+  enviadas = [];
+  let turno = await comoOperador(() => turnos.open(a.op.id, { fondoInicial: 1000 }));
+  await assert.rejects(cerrar(turno, 700, 1000), (e) => e.response.code === 'MOTIVO_DIFERENCIA_REQUERIDO');
+  await esperarEnvios(1);
+  assert.deepEqual(enviadas, [], 'un cierre rechazado no notifica');
+  await cerrar(turno, 700, 1000, 'No sé el motivo');
+  await esperarEnvios(1);
+  assert.deepEqual(enviadas.map((e) => [e.a, e.titulo]), [['admin-a', 'Turno cerrado con diferencia']]);
+  assert.ok(!/300|700/.test(enviadas[0].cuerpo) && enviadas[0].cuerpo.startsWith('A1 · '));
+  assert.equal((await cartelera(a.admin, playa, '&origen=CAJA')).data[0].origin, 'Cierre de turno');
+
+  enviadas = [];
+  const [{ id: anterior }] = await ds.query(`SELECT id FROM turnos WHERE "playaId" = $1 ORDER BY "fechaCierre" DESC LIMIT 1`, [playa.id]);
+  turno = await comoOperador(() => turnos.open(a.op.id, { fondoInicial: 500, turnoAnteriorId: anterior, motivoApertura: 'Faltaban billetes' }));
+  await esperarEnvios(1);
+  assert.deepEqual(enviadas.map((e) => e.titulo), ['Caja abierta con diferencia']);
+  enviadas = [];
+  await cerrar(turno, 500, 500, 'Todo bien');
+  await esperarEnvios(1);
+  assert.deepEqual(enviadas, []);
+});
+
+test('una caja que nadie cierra se avisa desde el primer día y una vez por cada día que pasa', async () => {
+  const [playa] = a.playas;
+  const cajas = app.get(load('notificaciones/cajas-sin-cerrar.service', 'CajasSinCerrarService'));
+  const [{ id: cajaId }] = await ds.query('SELECT id FROM cash_registers WHERE "playaId" = $1', [playa.id]);
+  const [{ id: sesion }] = await ds.query(`INSERT INTO cash_sessions ("playaId","cajaId",estado,"fechaApertura","fondoInicial") VALUES ($1,$2,'ABIERTO','2026-12-20T12:00:00Z',0) RETURNING id`, [playa.id, cajaId]);
+  const enHora = async (momento) => { enviadas = []; mock.timers.enable({ apis: ['Date'], now: new Date(momento) }); try { await Promise.all([cajas.revisar(), cajas.revisar()]); } finally { mock.timers.reset(); } await esperarEnvios(1); return enviadas.map((e) => [e.a, e.titulo]); };
+  assert.deepEqual(await enHora('2026-12-21T11:00:00Z'), [], 'un turno largo no alcanza');
+  assert.deepEqual(await enHora('2026-12-21T13:00:00Z'), [['admin-a', 'Caja sin cerrar hace 1 día']]);
+  assert.deepEqual(await enHora('2026-12-21T20:00:00Z'), [], 'el mismo día no se repite');
+  assert.deepEqual(await enHora('2026-12-23T13:00:00Z'), [['admin-a', 'Caja sin cerrar hace 3 días']]);
+  const propias = (await cartelera(a.admin, playa, '&origen=CAJA')).data.filter((n) => n.origin === 'Caja sin cerrar');
+  assert.equal(propias.length, 1, 'un solo aviso, que se actualiza');
+  assert.match(propias[0].description, /desde el 20\/12\/2026 a las 09:00, hace 3 días/);
+  assert.equal((await cartelera(a.op, playa, '&origen=CAJA')).data.some((n) => n.origin === 'Caja sin cerrar'), false);
+  await ds.query(`UPDATE cash_sessions SET estado = 'CERRADO', "fechaCierre" = now() WHERE id = $1`, [sesion]);
+  assert.deepEqual(await enHora('2026-12-25T13:00:00Z'), [], 'cerrada, no avisa más');
 });
 
 test('deja de recibir quien dejó de ser administrador, cambió la contraseña o sacó el permiso', async () => {

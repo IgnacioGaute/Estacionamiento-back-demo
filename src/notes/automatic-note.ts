@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { DataSource, EntityManager } from 'typeorm';
 import { tenantContext, TenantScope } from 'src/tenancy/tenant-context';
+import { avisarAdministradores } from 'src/notificaciones/avisar-plataforma';
 
 type AutomaticNote = {
   sourceKey: string;
@@ -21,8 +22,11 @@ type AutomaticNote = {
   unica?: boolean;
   // La playa donde se publica cuando se escribe fuera del scope de una (un aviso a varias empresas).
   destino?: TenantScope;
+  // Además del aviso, una notificación a los administradores que la activaron (menos a su autor).
+  // Se ve con el celular bloqueado: sin importes.
+  notificar?: { titulo: string; cuerpo: string };
 };
-type PendingNote = { noteId: string; authorId: string | null; scope?: TenantScope };
+type PendingNote = { noteId: string; authorId: string | null; scope?: TenantScope; notificar?: AutomaticNote['notificar'] & { etiqueta: string } };
 const QUEUE = 'automaticNotes';
 const SNAPSHOTS = 'automaticNoteSnapshots';
 
@@ -50,7 +54,8 @@ export async function publishAutomaticNote(manager: EntityManager, input: Automa
       input.sourceKey, input.origin, input.sourceType, input.sourceId, input.context ?? null, input.paraRevisar ?? true, input.soloAdmin ?? false]);
   if (rows[0]) {
     const queue: Map<string, PendingNote> = manager.queryRunner.data[QUEUE] ??= new Map();
-    queue.set(rows[0].id, { noteId: rows[0].id, authorId: authorId ?? null, scope });
+    queue.set(rows[0].id, { noteId: rows[0].id, authorId: authorId ?? null, scope,
+      ...(input.notificar ? { notificar: { ...input.notificar, etiqueta: input.sourceKey } } : {}) });
   }
   return !!rows[0];
 }
@@ -70,6 +75,8 @@ export function installAutomaticNoteNotifications(ds: DataSource, send: (data: o
       delete event.queryRunner.data[QUEUE];
       delete event.queryRunner.data[SNAPSHOTS];
       for (const note of queue?.values() ?? []) {
+        if (note.notificar && note.scope?.playaId)
+          avisarAdministradores({ ...note.notificar, playaId: note.scope.playaId, excepto: note.authorId });
         const emit = () => send({ id: randomUUID(), type: 'NEW_NOTE', noteId: note.noteId, authorId: note.authorId });
         void Promise.resolve().then(() => note.scope ? tenantContext.run(note.scope, emit) : emit())
           .catch(error => logger.warn(`No se pudo anunciar el aviso: ${error.message}`));

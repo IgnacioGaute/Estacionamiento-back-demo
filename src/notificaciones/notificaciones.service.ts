@@ -3,7 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { DataSource } from 'typeorm';
 import * as webpush from 'web-push';
 import { tenantContext } from 'src/tenancy/tenant-context';
-import { conectarAvisosPlataforma } from './avisar-plataforma';
+import { AvisoDePlaya, conectarAvisosPlataforma } from './avisar-plataforma';
 import type { DispositivoPushDto } from './dto/notificaciones.dto';
 
 export type NotificacionPush = {
@@ -58,7 +58,7 @@ export class NotificacionesService implements OnModuleInit {
   }
 
   onModuleInit() {
-    conectarAvisosPlataforma((aviso) => void this.aLaPlataforma(aviso));
+    conectarAvisosPlataforma((aviso) => void this.aLaPlataforma(aviso), (aviso) => void this.dePlaya(aviso));
   }
 
   // Con lo que el navegador pide el permiso. null = apagadas en este servidor: la pantalla no ofrece
@@ -107,6 +107,22 @@ export class NotificacionesService implements OnModuleInit {
   /** A los administradores de una empresa. */
   aLosAdministradores(empresaId: string, notificacion: NotificacionPush) {
     return this.enviar(`u.role = 'ADMIN' AND u."empresaId" = $1`, [empresaId], notificacion);
+  }
+
+  /** Lo que pasó en una playa, a los administradores de su empresa menos a quien lo hizo. Abre Avisos. */
+  async dePlaya({ playaId, titulo, cuerpo, etiqueta, excepto }: AvisoDePlaya) {
+    if (!this.vapid) return 0;
+    try {
+      const [playa] = await tenantContext.exit(() => this.ds.query('SELECT nombre, "empresaId" FROM playas WHERE id = $1', [playaId]));
+      if (!playa?.empresaId) return 0;
+      const completo = `${playa.nombre} · ${cuerpo}`;
+      return await this.enviar(`u.role = 'ADMIN' AND u."empresaId" = $1 AND u.id IS DISTINCT FROM $2::uuid`, [playa.empresaId, excepto || null], {
+        titulo, cuerpo: completo.length > 160 ? `${completo.slice(0, 157)}…` : completo, ruta: '/notes', playaId, etiqueta,
+      });
+    } catch (error) {
+      this.logger.error(`No se pudo notificar un aviso de la playa: ${error instanceof Error ? error.message : error}`);
+      return 0;
+    }
   }
 
   /** A los super admins: lo que pasa con las cuentas, no lo de cada playa. */
